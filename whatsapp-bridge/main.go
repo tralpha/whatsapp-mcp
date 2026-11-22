@@ -158,6 +158,14 @@ func NewMessageStore(dsn string) (*MessageStore, error) {
 			reacted_at TIMESTAMPTZ,
 			PRIMARY KEY (status_message_id, reactor_jid)
 		);
+		CREATE TABLE IF NOT EXISTS message_reactions (
+			message_id TEXT,
+			chat_jid TEXT,
+			reactor_jid TEXT,
+			reaction TEXT,
+			reacted_at TIMESTAMPTZ,
+			PRIMARY KEY (message_id, chat_jid, reactor_jid)
+		);
 	`); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("create tables: %w", err)
@@ -671,6 +679,29 @@ func (store *MessageStore) RecordStatusReaction(statusMessageID, reactorJID, rea
 		 VALUES ($1, $2, $3, $4)
 		 ON CONFLICT (status_message_id, reactor_jid) DO UPDATE SET reaction = EXCLUDED.reaction, reacted_at = EXCLUDED.reacted_at`,
 		statusMessageID, reactorJID, reaction, reactedAt,
+	)
+	return err
+}
+
+// RecordMessageReaction upserts one reaction on an ordinary chat message (ours
+// or theirs, including reactions from our own phone). Empty clears it, like
+// RecordStatusReaction. Read by jobs that treat a reaction as an approval.
+func (store *MessageStore) RecordMessageReaction(messageID, chatJID, reactorJID, reaction string, reactedAt time.Time) error {
+	if messageID == "" || chatJID == "" || reactorJID == "" {
+		return nil
+	}
+	if reaction == "" {
+		_, err := store.db.Exec(
+			`DELETE FROM message_reactions WHERE message_id = $1 AND chat_jid = $2 AND reactor_jid = $3`,
+			messageID, chatJID, reactorJID,
+		)
+		return err
+	}
+	_, err := store.db.Exec(
+		`INSERT INTO message_reactions (message_id, chat_jid, reactor_jid, reaction, reacted_at)
+		 VALUES ($1, $2, $3, $4, $5)
+		 ON CONFLICT (message_id, chat_jid, reactor_jid) DO UPDATE SET reaction = EXCLUDED.reaction, reacted_at = EXCLUDED.reacted_at`,
+		messageID, chatJID, reactorJID, reaction, reactedAt,
 	)
 	return err
 }
@@ -1493,6 +1524,17 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		} else {
 			fmt.Printf("[%s] ⭐ %s reacted %s to status %s\n", timestamp, sender, reactionEmoji, statusMessageID)
 		}
+		return
+	}
+
+	// A reaction on an ordinary message (theirs, or ours from our own phone).
+	// Stored so a job can read approvals; otherwise it would be dropped below.
+	if reaction := msg.Message.GetReactionMessage(); reaction != nil {
+		target := reaction.GetKey().GetID()
+		if err := messageStore.RecordMessageReaction(target, chatJID, sender, reaction.GetText(), msg.Info.Timestamp); err != nil {
+			logger.Warnf("RecordMessageReaction %s: %v", target, err)
+		}
+		fmt.Printf("[%s] %s reacted %q to %s in %s\n", msg.Info.Timestamp.Format("2006-01-02 15:04:05"), sender, reaction.GetText(), target, chatJID)
 		return
 	}
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 	"testing"
 
 	waProto "go.mau.fi/whatsmeow/binary/proto"
@@ -57,5 +58,20 @@ func TestStatusQuoteMessage(t *testing.T) {
 	}
 	if statusQuoteMessage("hi", "", "", nil, nil, nil, 0).GetConversation() != "hi" || statusQuoteMessage("", "", "", nil, nil, nil, 0) != nil {
 		t.Fatal("text quote")
+	}
+}
+
+func TestIsStatusView(t *testing.T) {
+	r := func(fromMe bool, chat types.JID, rt types.ReceiptType) *events.Receipt {
+		return &events.Receipt{MessageSource: types.MessageSource{Chat: chat, IsFromMe: fromMe}, Type: rt}
+	}
+	if !isStatusView(r(false, types.StatusBroadcastJID, types.ReceiptTypeRead)) || !isStatusView(r(false, types.StatusBroadcastJID, types.ReceiptTypePlayed)) {
+		t.Error("a viewer's read/played receipt on our status is a view")
+	}
+	if isStatusView(r(true, types.StatusBroadcastJID, types.ReceiptTypeRead)) {
+		t.Error("our own receipt (viewing someone else's status) is not a view of ours")
+	}
+	if isStatusView(r(false, types.StatusBroadcastJID, types.ReceiptTypeDelivered)) || isStatusView(r(false, types.JID{User: "1", Server: types.DefaultUserServer}, types.ReceiptTypeRead)) {
+		t.Error("delivered or non-status receipts are not views")
 	}
 }

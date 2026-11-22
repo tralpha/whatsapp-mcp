@@ -604,6 +604,14 @@ func (store *MessageStore) GetStatuses(limit int) ([]StatusRow, error) {
 	return statuses, nil
 }
 
+// isStatusView: a read/played receipt in status@broadcast sent by someone else.
+// Our own devices also send these when Ralph views other people's statuses
+// (IsFromMe, participant = us); those were wrongly counted as views of ours.
+func isStatusView(v *events.Receipt) bool {
+	return v.MessageSource.Chat == types.StatusBroadcastJID && !v.MessageSource.IsFromMe &&
+		(v.Type == types.ReceiptTypeRead || v.Type == types.ReceiptTypePlayed)
+}
+
 // RecordStatusView upserts one (status_message_id, viewer) row when someone
 // views our status. Capture is forward-only: no backfill of views before deploy.
 func (store *MessageStore) RecordStatusView(statusMessageID, viewerJID string, viewedAt time.Time) error {
@@ -3142,11 +3150,9 @@ func main() {
 			}
 			notifyPresence(jid)
 		case *events.Receipt:
-			// A read/played receipt whose chat is status@broadcast means someone
-			// viewed OUR status. MessageIDs reference our status posts; the viewer
-			// is the receipt sender. Capture is forward-only (no backfill).
-			if v.MessageSource.Chat.String() == "status@broadcast" &&
-				(v.Type == types.ReceiptTypeRead || v.Type == types.ReceiptTypePlayed) {
+			// A read/played receipt in status@broadcast from someone else means they
+			// viewed OUR status (see isStatusView). Capture is forward-only.
+			if isStatusView(v) {
 				viewer := v.MessageSource.Sender.String()
 				for _, mid := range v.MessageIDs {
 					if err := messageStore.RecordStatusView(mid, viewer, v.Timestamp); err != nil {

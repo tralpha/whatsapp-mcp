@@ -31,8 +31,8 @@ import (
 	"github.com/mdp/qrterminal"
 
 	"go.mau.fi/whatsmeow"
-	"go.mau.fi/whatsmeow/store"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -466,7 +466,6 @@ func (store *MessageStore) GetMessages(chatJID string, limit int) ([]Message, er
 	return messages, nil
 }
 
-
 // GetLatestMessageAnchor returns the newest message in a chat with the fields
 // BuildHistorySyncRequest needs. Empty id means the chat has no rows yet.
 func (store *MessageStore) GetLatestMessageAnchor(chatJID string) (id string, isFromMe bool, ts time.Time, err error) {
@@ -870,9 +869,9 @@ type ReactRequest struct {
 type StatusReplyRequest struct {
 	Recipient       string `json:"recipient"`         // digits of the poster's phone, routes the DM
 	StatusMessageID string `json:"status_message_id"` // the status post's id
-	Participant     string `json:"participant"`       // poster's JID as stored on the status row's sender
+	Participant     string `json:"participant"`       // poster: full JID (<lid>@lid), or bare digits resolved via the LID store
 	Message         string `json:"message"`           // the reply text
-	QuotedType      string `json:"quoted_type"`       // optional: "image" | "video" | "text" (best-effort context)
+	QuotedType      string `json:"quoted_type"`       // ignored: the quote is rebuilt from the stored status row
 }
 
 // ReplyRequest is the body for /api/reply. A quoted reply is a normal
@@ -917,7 +916,7 @@ const (
 // status broadcast JID, sender is the poster, id is the status post id.
 type StatusReactRequest struct {
 	StatusMessageID string `json:"status_message_id"` // the status post's id
-	Participant     string `json:"participant"`       // poster's JID (tolerate bare number)
+	Participant     string `json:"participant"`       // poster: full JID (<lid>@lid), or bare digits resolved via the LID store
 	Reaction        string `json:"reaction"`          // emoji; empty clears
 }
 
@@ -1644,6 +1643,75 @@ func (store *MessageStore) GetMediaInfo(id, chatJID string) (string, string, str
 	return mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, err
 }
 
+// StatusQuote rebuilds a status post as the QuotedMessage of a reply, from the
+// stored row (media pointers and caption, or the text). Nil when not stored.
+func (store *MessageStore) StatusQuote(id string) *waProto.Message {
+	var content, mediaType, url string
+	var mediaKey, sha, encSHA []byte
+	var length uint64
+	err := store.db.QueryRow(
+		`SELECT COALESCE(content, ''), COALESCE(media_type, ''), COALESCE(url, ''), media_key, file_sha256, file_enc_sha256, COALESCE(file_length, 0)
+		 FROM messages WHERE id = $1 AND chat_jid = 'status@broadcast'`, id,
+	).Scan(&content, &mediaType, &url, &mediaKey, &sha, &encSHA, &length)
+	if err != nil {
+		return nil
+	}
+	return statusQuoteMessage(content, mediaType, url, mediaKey, sha, encSHA, length)
+}
+
+func statusQuoteMessage(content, mediaType, url string, mediaKey, sha, encSHA []byte, length uint64) *waProto.Message {
+	var caption *string
+	if content != "" {
+		caption = proto.String(content)
+	}
+	switch mediaType {
+	case "image":
+		return &waProto.Message{ImageMessage: &waProto.ImageMessage{URL: proto.String(url), MediaKey: mediaKey,
+			FileSHA256: sha, FileEncSHA256: encSHA, FileLength: proto.Uint64(length), Caption: caption}}
+	case "video":
+		return &waProto.Message{VideoMessage: &waProto.VideoMessage{URL: proto.String(url), MediaKey: mediaKey,
+			FileSHA256: sha, FileEncSHA256: encSHA, FileLength: proto.Uint64(length), Caption: caption}}
+	case "":
+		if caption != nil {
+			return &waProto.Message{Conversation: caption}
+		}
+	}
+	return nil
+}
+
+// posterJID turns a status poster into a JID. A full JID is parsed as is. Bare
+// digits are ambiguous (stored senders drop the server, and ~97% are LIDs), so
+// they are resolved via the LID<->PN store; unknown digits are refused rather
+// than guessed, since a LID read as a phone number could be a stranger.
+func posterJID(s string, known func(types.JID) bool) (types.JID, error) {
+	s = strings.TrimPrefix(strings.TrimSpace(s), "+")
+	if strings.Contains(s, "@") {
+		jid, err := types.ParseJID(s)
+		if err != nil {
+			return jid, fmt.Errorf("bad participant %q: %w", s, err)
+		}
+		return jid.ToNonAD(), nil
+	}
+	for _, jid := range []types.JID{{User: s, Server: types.HiddenUserServer}, {User: s, Server: types.DefaultUserServer}} {
+		if s != "" && known(jid) {
+			return jid, nil
+		}
+	}
+	return types.JID{}, fmt.Errorf("participant %q: unknown LID or phone, pass the full JID (<lid>@lid or <phone>@s.whatsapp.net)", s)
+}
+
+func clientPosterJID(client *whatsmeow.Client, s string) (types.JID, error) {
+	return posterJID(s, func(jid types.JID) bool {
+		var alt types.JID
+		if jid.Server == types.HiddenUserServer {
+			alt, _ = client.Store.LIDs.GetPNForLID(context.Background(), jid)
+		} else {
+			alt, _ = client.Store.LIDs.GetLIDForPN(context.Background(), jid)
+		}
+		return !alt.IsEmpty()
+	})
+}
+
 // MediaDownloader implements the whatsmeow.DownloadableMessage interface
 type MediaDownloader struct {
 	URL           string
@@ -1985,9 +2053,8 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, retry
 	// /api/status-reply — reply to someone's status/story. This is a normal DM
 	// to the poster carrying a ContextInfo that threads it to their status post
 	// (StanzaID + RemoteJID "status@broadcast" + Participant). QuotedMessage is
-	// best-effort: we do not persist the original status payload, so at most a
-	// minimal placeholder of the given kind is attached. The reply still threads
-	// via StanzaID without it. Returns the same shape as /api/react.
+	// rebuilt from the stored status row (media pointers and caption); a status
+	// we never stored threads via StanzaID alone. Returns the same shape as /api/react.
 	mux.HandleFunc("/api/status-reply", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -2034,33 +2101,17 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, retry
 			}
 		}
 
-		// Participant is the poster's JID as stored on the status row's sender.
-		// It may be a bare LID/number or a full JID; tolerate both like /api/react.
-		var participantJID types.JID
-		if strings.Contains(req.Participant, "@") {
-			participantJID, err = types.ParseJID(req.Participant)
-			if err != nil {
-				http.Error(w, fmt.Sprintf("Error parsing participant: %v", err), http.StatusBadRequest)
-				return
-			}
-		} else {
-			participantJID = types.JID{User: req.Participant, Server: "s.whatsapp.net"}
+		participantJID, err := clientPosterJID(client, req.Participant)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
 
 		ctxInfo := &waProto.ContextInfo{
-			StanzaID:    proto.String(req.StatusMessageID),
-			RemoteJID:   proto.String("status@broadcast"),
-			Participant: proto.String(participantJID.String()),
-		}
-		// Best-effort quoted context. We have no original payload, so attach a
-		// minimal placeholder of the requested kind. Omitted leaves it nil.
-		switch req.QuotedType {
-		case "image":
-			ctxInfo.QuotedMessage = &waProto.Message{ImageMessage: &waProto.ImageMessage{}}
-		case "video":
-			ctxInfo.QuotedMessage = &waProto.Message{VideoMessage: &waProto.VideoMessage{}}
-		case "text":
-			ctxInfo.QuotedMessage = &waProto.Message{Conversation: proto.String(req.Message)}
+			StanzaID:      proto.String(req.StatusMessageID),
+			RemoteJID:     proto.String("status@broadcast"),
+			Participant:   proto.String(participantJID.String()),
+			QuotedMessage: messageStore.StatusQuote(req.StatusMessageID), // nil still threads via StanzaID
 		}
 
 		msg := &waProto.Message{
@@ -2422,17 +2473,19 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, retry
 			_ = json.NewEncoder(w).Encode(SendMessageResponse{Success: false, Message: "Not connected to WhatsApp"})
 			return
 		}
-		// Participant is the poster's JID. Tolerate a bare number like /api/react.
-		var participantJID types.JID
-		var err error
-		if strings.Contains(req.Participant, "@") {
-			participantJID, err = types.ParseJID(req.Participant)
-			if err != nil {
-				http.Error(w, fmt.Sprintf("Error parsing participant: %v", err), http.StatusBadRequest)
+		participantJID, err := clientPosterJID(client, req.Participant)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		// Official clients view a status before reacting, which sends the read
+		// receipt (read-self when our read receipts are off) to the poster.
+		if req.Reaction != "" {
+			if err := client.MarkRead(context.Background(), []types.MessageID{req.StatusMessageID}, time.Now(),
+				types.StatusBroadcastJID, participantJID); err != nil {
+				respondStatusResult(w, fmt.Errorf("mark status read: %w", err), "")
 				return
 			}
-		} else {
-			participantJID = types.JID{User: req.Participant, Server: "s.whatsapp.net"}
 		}
 
 		reactionMsg := client.BuildReaction(types.StatusBroadcastJID, participantJID, req.StatusMessageID, req.Reaction)
@@ -2444,6 +2497,11 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, retry
 			w.WriteHeader(http.StatusInternalServerError)
 			_ = json.NewEncoder(w).Encode(SendMessageResponse{Success: false, Message: fmt.Sprintf("Error sending status reaction: %v", err)})
 			return
+		}
+		// Our own reactions to others' statuses share status_reactions, keyed by their
+		// status id with us as reactor (daily caps count these rows).
+		if err := messageStore.RecordStatusReaction(req.StatusMessageID, client.Store.ID.User, req.Reaction, time.Now()); err != nil {
+			fmt.Printf("[status-react] persist %s: %v\n", req.StatusMessageID, err)
 		}
 		_ = json.NewEncoder(w).Encode(SendMessageResponse{Success: true, Message: "Status reaction sent", MessageID: resp.ID})
 	})
@@ -3292,7 +3350,6 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 	}
 	return name
 }
-
 
 // requestRecentHistoryBackfill asks the phone for recent history on DM chats.
 // Companion devices sometimes stop receiving live IsFromMe copies of messages

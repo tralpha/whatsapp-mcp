@@ -278,9 +278,6 @@ func extractQuote(msg *waProto.Message) quote {
 	}
 	qm := ci.GetQuotedMessage()
 	text := extractTextContent(qm)
-	if text == "" {
-		text = qm.GetImageMessage().GetCaption() + qm.GetVideoMessage().GetCaption() + qm.GetDocumentMessage().GetCaption()
-	}
 	sender := ci.GetParticipant()
 	if i := strings.IndexByte(sender, '@'); i >= 0 {
 		sender = sender[:i] // match messages.sender, which stores the bare user
@@ -803,6 +800,19 @@ func extractTextContent(msg *waProto.Message) string {
 		return text
 	} else if extendedText := msg.GetExtendedTextMessage(); extendedText != nil {
 		return extendedText.GetText()
+	}
+	// Media captions (statuses and chat media alike). History sync hands us the
+	// raw message, so also look through the wrappers live events already peel.
+	if c := msg.GetImageMessage().GetCaption() + msg.GetVideoMessage().GetCaption() + msg.GetDocumentMessage().GetCaption(); c != "" {
+		return c
+	}
+	for _, inner := range []*waProto.Message{
+		msg.GetDocumentWithCaptionMessage().GetMessage(), msg.GetEphemeralMessage().GetMessage(),
+		msg.GetViewOnceMessage().GetMessage(), msg.GetViewOnceMessageV2().GetMessage(),
+	} {
+		if t := extractTextContent(inner); t != "" {
+			return t
+		}
 	}
 	return ""
 }
@@ -2426,7 +2436,9 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, retry
 		}
 
 		reactionMsg := client.BuildReaction(types.StatusBroadcastJID, participantJID, req.StatusMessageID, req.Reaction)
-		resp, err := client.SendMessage(context.Background(), types.StatusBroadcastJID, reactionMsg)
+		// Only the poster and our own devices, never the whole status audience.
+		resp, err := client.SendMessage(context.Background(), types.StatusBroadcastJID, reactionMsg,
+			whatsmeow.SendRequestExtra{StatusRecipients: []types.JID{participantJID.ToNonAD()}})
 		w.Header().Set("Content-Type", "application/json")
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -3393,14 +3405,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 			if msg == nil || msg.Message == nil {
 				continue
 			}
-			var content string
-			if msg.Message.Message != nil {
-				if conv := msg.Message.Message.GetConversation(); conv != "" {
-					content = conv
-				} else if ext := msg.Message.Message.GetExtendedTextMessage(); ext != nil {
-					content = ext.GetText()
-				}
-			}
+			content := extractTextContent(msg.Message.Message)
 			var mediaType, filename, url string
 			var mediaKey, fileSHA256, fileEncSHA256 []byte
 			var fileLength uint64

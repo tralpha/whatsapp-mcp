@@ -154,6 +154,10 @@ type SendRequestExtra struct {
 	MediaHandle string
 
 	Meta *types.MsgMetaInfo
+	// StatusRecipients, for StatusBroadcastJID, sends only to these users plus our own
+	// devices instead of the status privacy audience (Vita patch). Required for a
+	// reaction to someone else's status, which must reach only the poster.
+	StatusRecipients []types.JID
 	// use this only if you know what you are doing
 	AdditionalNodes *[]waBinary.Node
 }
@@ -313,7 +317,7 @@ func (cli *Client) SendMessage(ctx context.Context, to types.JID, message *waE2E
 				extraParams.addressingMode = types.AddressingModePN
 			}
 		} else {
-			groupParticipants, err = cli.getBroadcastListParticipants(ctx, to)
+			groupParticipants, err = cli.getBroadcastListParticipants(ctx, to, req.StatusRecipients)
 			if err != nil {
 				err = fmt.Errorf("failed to get broadcast list members: %w", err)
 				return

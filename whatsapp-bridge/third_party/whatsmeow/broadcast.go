@@ -15,10 +15,13 @@ import (
 	"go.mau.fi/whatsmeow/types"
 )
 
-func (cli *Client) getBroadcastListParticipants(ctx context.Context, jid types.JID) ([]types.JID, error) {
+func (cli *Client) getBroadcastListParticipants(ctx context.Context, jid types.JID, recipients []types.JID) ([]types.JID, error) {
 	var list []types.JID
 	var err error
-	if jid == types.StatusBroadcastJID {
+	if jid == types.StatusBroadcastJID && len(recipients) > 0 {
+		// Vita patch: explicit recipients (a status reaction goes to the poster only).
+		list = append(list, recipients...)
+	} else if jid == types.StatusBroadcastJID {
 		list, err = cli.getStatusBroadcastRecipients(ctx)
 	} else {
 		return nil, ErrBroadcastListUnsupported
@@ -33,7 +36,7 @@ func (cli *Client) getBroadcastListParticipants(ctx context.Context, jid types.J
 
 	selfIndex := -1
 	for i, participant := range list {
-		if participant.User == ownID.User {
+		if participant.User == ownID.User || participant.User == cli.getOwnLID().User {
 			selfIndex = i
 			break
 		}

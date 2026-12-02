@@ -75,3 +75,9 @@ func TestIsStatusView(t *testing.T) {
 		t.Error("delivered or non-status receipts are not views")
 	}
 }
+
+func TestShareableStatus(t *testing.T) {
+	if !shareableStatus().GetFeatureEligibilities().GetCanBeReshared() {
+		t.Fatal("status must be reshareable")
+	}
+}

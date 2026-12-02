@@ -2896,6 +2896,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, retry
 				URL: &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey,
 				FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,
 				JPEGThumbnail: thumb, Width: optU32(width), Height: optU32(height),
+				ContextInfo: shareableStatus(),
 			}
 		case "video":
 			msg.VideoMessage = &waProto.VideoMessage{
@@ -2903,6 +2904,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, retry
 				URL: &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey,
 				FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,
 				JPEGThumbnail: thumb, Width: optU32(width), Height: optU32(height), Seconds: optU32(secs),
+				ContextInfo: shareableStatus(),
 			}
 		}
 		sendStatusAsync(w, client, msg, fmt.Sprintf("%s, %d bytes", mediaType, len(mediaBytes)))

@@ -10,7 +10,9 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
+	"google.golang.org/protobuf/proto"
 )
 
 // A status goes to every recipient's devices (~1850 people on hk), which takes
@@ -67,4 +69,11 @@ func sendStatusAsync(w http.ResponseWriter, client *whatsmeow.Client, msg *waPro
 	w.WriteHeader(http.StatusAccepted)
 	_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "message_id": id, "state": "pending",
 		"message": "status accepted (" + detail + "); poll /api/status/result?id=" + id})
+}
+
+// shareableStatus lets viewers reshare our status (the "Share" button). The
+// phone's "Allow sharing" privacy toggle only applies to statuses posted from
+// the phone; an API-sent status carries the permission itself or has none.
+func shareableStatus() *waE2E.ContextInfo {
+	return &waE2E.ContextInfo{FeatureEligibilities: &waE2E.ContextInfo_FeatureEligibilities{CanBeReshared: proto.Bool(true)}}
 }

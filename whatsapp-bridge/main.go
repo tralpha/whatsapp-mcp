@@ -3041,6 +3041,7 @@ func main() {
 		store.DeviceProps.HistorySyncConfig.CompleteOnDemandReady = proto.Bool(true)
 	}
 
+	refreshWAVersion(logger)
 	client := whatsmeow.NewClient(deviceStore, logger)
 	if client == nil {
 		logger.Errorf("Failed to create WhatsApp client")
@@ -3223,6 +3224,22 @@ func main() {
 // nothing looked broken while inbound messages silently stopped for a day.
 // Connect() is safe to call when already connected (returns
 // ErrAlreadyConnected), and is a no-op worth retrying otherwise.
+// refreshWAVersion pins the client to web.whatsapp.com's current revision.
+// The vendored default goes stale and WhatsApp then refuses every connect with 405.
+func refreshWAVersion(logger waLog.Logger) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	ver, err := whatsmeow.GetLatestVersion(ctx, nil)
+	if err != nil {
+		logger.Warnf("WA version refresh failed, keeping %s: %v", store.GetWAVersion().String(), err)
+		return
+	}
+	if *ver != store.GetWAVersion() {
+		logger.Infof("WA version %s -> %s", store.GetWAVersion().String(), ver.String())
+		store.SetWAVersion(*ver)
+	}
+}
+
 func reconnectWatchdog(client *whatsmeow.Client, logger waLog.Logger) {
 	const interval = 60 * time.Second
 	for {
@@ -3231,6 +3248,7 @@ func reconnectWatchdog(client *whatsmeow.Client, logger waLog.Logger) {
 			continue
 		}
 		logger.Warnf("watchdog: socket down, redialing")
+		refreshWAVersion(logger)
 		if err := client.Connect(); err != nil && err != whatsmeow.ErrAlreadyConnected {
 			logger.Errorf("watchdog: reconnect failed: %v", err)
 		}

@@ -1149,7 +1149,7 @@ func sendWhatsAppMessage(
 		if err != nil {
 			return false, fmt.Sprintf("Error sending message: %v", err), ""
 		}
-		persistOutbound(client, messageStore, resp.ID, recipientJID, message, "", "")
+		persistOutbound(client, messageStore, resp.ID, recipientJID, message, "", "", whatsmeow.UploadResponse{})
 		return true, fmt.Sprintf("Message sent to %s", recipient), resp.ID
 	}
 
@@ -1163,6 +1163,7 @@ func sendWhatsAppMessage(
 				return false, fmt.Sprintf("Error converting audio to a voice note: %v", convErr), ""
 			}
 			mediaData, mimeType = opus, "audio/ogg; codecs=opus"
+			docFilename = strings.TrimSuffix(docFilename, filepath.Ext(docFilename)) + ".ogg"
 		} else {
 			mimeType = "audio/ogg; codecs=opus"
 		}
@@ -1215,7 +1216,7 @@ func sendWhatsAppMessage(
 	if err != nil {
 		return false, fmt.Sprintf("Error sending message: %v", err), ""
 	}
-	persistOutbound(client, messageStore, sendResp.ID, recipientJID, message, mediaTypeLabel(mediaType), docFilename)
+	persistOutbound(client, messageStore, sendResp.ID, recipientJID, message, mediaTypeLabel(mediaType), docFilename, resp)
 	return true, fmt.Sprintf("Message sent to %s", recipient), sendResp.ID
 }
 
@@ -1339,7 +1340,7 @@ func resolveViaIsOnWhatsApp(client *whatsmeow.Client, phone string) (types.JID, 
 // back as events, so without this every /api/send was invisible in the DB —
 // which made a "sent" log row impossible to verify against real delivery.
 // Best-effort: a persistence failure never fails the send.
-func persistOutbound(client *whatsmeow.Client, store *MessageStore, msgID string, chatJID types.JID, content, mediaType, filename string) {
+func persistOutbound(client *whatsmeow.Client, store *MessageStore, msgID string, chatJID types.JID, content, mediaType, filename string, upload whatsmeow.UploadResponse) {
 	if store == nil || msgID == "" {
 		return
 	}
@@ -1347,9 +1348,15 @@ func persistOutbound(client *whatsmeow.Client, store *MessageStore, msgID string
 	if client.Store != nil && client.Store.ID != nil {
 		sender = client.Store.ID.User
 	}
+	// A send is not echoed back to this client. Persist the metadata of the
+	// actual upload (after any Opus conversion) in the same row as the receipt.
+	location := upload.URL
+	if location == "" {
+		location = upload.DirectPath
+	}
 	if err := store.StoreMessage(
 		msgID, chatJID.String(), sender, content, time.Now(), true,
-		mediaType, filename, "", nil, nil, nil, 0,
+		mediaType, filename, location, upload.MediaKey, upload.FileSHA256, upload.FileEncSHA256, upload.FileLength,
 	); err != nil {
 		fmt.Printf("[send] persist outbound %s failed: %v\n", msgID, err)
 	}
@@ -2178,7 +2185,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, retry
 			return
 		}
 		// whatsmeow does not echo our own sends; mirror /api/send and persist.
-		persistOutbound(client, messageStore, resp.ID, dmJID, req.Message, "", "")
+		persistOutbound(client, messageStore, resp.ID, dmJID, req.Message, "", "", whatsmeow.UploadResponse{})
 		_ = json.NewEncoder(w).Encode(SendMessageResponse{Success: true, Message: "Status reply sent", MessageID: resp.ID})
 	})
 
@@ -2248,7 +2255,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, retry
 			return
 		}
 		// whatsmeow does not echo our own sends; mirror /api/send and persist.
-		persistOutbound(client, messageStore, resp.ID, chatJID, req.Message, "", "")
+		persistOutbound(client, messageStore, resp.ID, chatJID, req.Message, "", "", whatsmeow.UploadResponse{})
 		if _, err := messageStore.SetQuote(resp.ID, chatJID.String(), quote{ID: req.MessageID, Sender: senderJID.User, Text: req.QuotedText}); err != nil {
 			fmt.Printf("[reply] persist quote %s failed: %v\n", resp.ID, err)
 		}

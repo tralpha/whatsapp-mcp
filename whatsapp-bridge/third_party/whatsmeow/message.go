@@ -59,29 +59,13 @@ func (cli *Client) handleEncryptedMessage(ctx context.Context, node *waBinary.No
 		go cli.updatePushName(ctx, info.Sender, info.SenderAlt, info, info.PushName)
 	}
 	if info.Sender.Server == types.NewsletterServer {
+		info.IsNewsletterStatus = node.Tag == "status"
 		var cancelled bool
 		defer cli.maybeDeferredAck(ctx, node)(&cancelled)
 		cancelled = cli.handlePlaintextMessage(ctx, info, node)
 	} else {
 		cli.decryptMessages(ctx, info, node)
 	}
-}
-
-func (cli *Client) handleUnencryptedMessage(ctx context.Context, node *waBinary.Node) {
-	info, err := cli.parseMessageInfo(node)
-	if err != nil {
-		cli.Log.Warnf("Failed to parse message: %v", err)
-		cli.sendAck(ctx, node, NackParsingError)
-		return
-	}
-	if info.Sender.Server != types.NewsletterServer {
-		cli.sendAck(ctx, node, 0)
-		return
-	}
-	info.IsNewsletterStatus = true
-	var cancelled bool
-	defer cli.maybeDeferredAck(ctx, node)(&cancelled)
-	cancelled = cli.handlePlaintextMessage(ctx, info, node)
 }
 
 func (cli *Client) parseMessageSource(node *waBinary.Node, requireParticipant bool) (source types.MessageSource, err error) {

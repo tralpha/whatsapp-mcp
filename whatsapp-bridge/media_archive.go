@@ -48,19 +48,19 @@ func loadArchivedMedia(ctx context.Context, archive mediaArchive, store archiveM
 	return data, true
 }
 
-func storeRecoveredMedia(ctx context.Context, archive mediaArchive, store archiveMetadataStore, account, messageID, chatJID, filename, contentType string, data []byte) {
+func storeRecoveredMedia(ctx context.Context, archive mediaArchive, store archiveMetadataStore, account, messageID, chatJID, filename, contentType string, data []byte) error {
 	if archive == nil {
-		return
+		return nil
 	}
 	key := archiveObjectKey(account, chatJID, messageID, filename)
 	etag, err := archive.Put(ctx, key, contentType, data)
+	if err == nil {
+		err = store.StoreArchiveSuccess(messageID, chatJID, key, etag)
+	}
 	if err != nil {
 		_ = store.StoreArchiveError(messageID, chatJID, err)
-		return
 	}
-	if err := store.StoreArchiveSuccess(messageID, chatJID, key, etag); err != nil {
-		_ = store.StoreArchiveError(messageID, chatJID, err)
-	}
+	return err
 }
 
 type r2Archive struct {
@@ -134,5 +134,5 @@ func archiveObjectKey(account, chatJID, messageID, filename string) string {
 	if cleanName == "." || cleanName == "/" || cleanName == "" {
 		cleanName = "media"
 	}
-	return path.Join(account, chatHash, messageID, cleanName)
+	return path.Join("whatsapp", account, chatHash, messageID, cleanName)
 }

@@ -115,6 +115,8 @@ func NewMessageStore(dsn string) (*MessageStore, error) {
 		ALTER TABLE messages ADD COLUMN IF NOT EXISTS archive_etag TEXT;
 		ALTER TABLE messages ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
 		ALTER TABLE messages ADD COLUMN IF NOT EXISTS archive_error TEXT;
+		ALTER TABLE messages ADD COLUMN IF NOT EXISTS archive_attempts INT NOT NULL DEFAULT 0;
+		ALTER TABLE messages ADD COLUMN IF NOT EXISTS archive_tried_at TIMESTAMPTZ;
 		ALTER TABLE messages ADD COLUMN IF NOT EXISTS edited_at TIMESTAMPTZ;
 		ALTER TABLE messages ADD COLUMN IF NOT EXISTS original_content TEXT;
 		ALTER TABLE messages ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
@@ -1857,7 +1859,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 
 // fetchMediaBytes fetches + decrypts media for a message and returns it as raw bytes.
 // Streams cleanly through the HTTP handler — no filesystem intermediate.
-func fetchMediaBytes(client *whatsmeow.Client, messageStore *MessageStore, retryCoordinator *mediaRetryCoordinator, archive mediaArchive, account, messageID, chatJID string) (mediaType, filename string, data []byte, err error) {
+func fetchMediaBytes(ctx context.Context, client *whatsmeow.Client, messageStore *MessageStore, retryCoordinator *mediaRetryCoordinator, archive mediaArchive, account, messageID, chatJID string) (mediaType, filename string, data []byte, err error) {
 	mt, fn, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, metaErr := messageStore.GetMediaInfo(messageID, chatJID)
 	if metaErr != nil {
 		return "", "", nil, fmt.Errorf("message not found: %w", metaErr)
@@ -1865,7 +1867,7 @@ func fetchMediaBytes(client *whatsmeow.Client, messageStore *MessageStore, retry
 	if mt == "" {
 		return "", "", nil, fmt.Errorf("message is not a media message")
 	}
-	if archivedData, ok := loadArchivedMedia(context.Background(), archive, messageStore, messageID, chatJID); ok {
+	if archivedData, ok := loadArchivedMedia(ctx, archive, messageStore, messageID, chatJID); ok {
 		return mt, fn, archivedData, nil
 	}
 	if url == "" || len(mediaKey) == 0 || len(fileSHA256) == 0 || len(fileEncSHA256) == 0 || fileLength == 0 {
@@ -1889,14 +1891,18 @@ func fetchMediaBytes(client *whatsmeow.Client, messageStore *MessageStore, retry
 		FileLength: fileLength, FileSHA256: fileSHA256, FileEncSHA256: fileEncSHA256,
 		MediaType: wt,
 	}
-	bytes, dlErr := client.Download(context.Background(), downloader)
+	bytes, dlErr := client.Download(ctx, downloader)
 	if dlErr != nil && retryCoordinator != nil && shouldRetryMediaDownload(dlErr) {
 		bytes, dlErr = retryExpiredMedia(client, messageStore, retryCoordinator, messageID, chatJID, mediaKey, downloader)
 	}
 	if dlErr != nil {
 		return "", "", nil, fmt.Errorf("decrypt/download failed: %w", dlErr)
 	}
-	storeRecoveredMedia(context.Background(), archive, messageStore, account, messageID, chatJID, fn, mimeForMediaType(mt, fn), bytes)
+	if archive != nil && messageStore.ShouldArchive(messageID, chatJID) {
+		if err := storeRecoveredMedia(ctx, archive, messageStore, account, messageID, chatJID, fn, mimeForMediaType(mt, fn), bytes); err != nil && retryCoordinator == nil {
+			return "", "", nil, err // The sweep needs the failure; a viewer still gets the file.
+		}
+	}
 	return mt, fn, bytes, nil
 }
 
@@ -2745,7 +2751,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, retry
 			http.Error(w, "message_id and chat_jid required", http.StatusBadRequest)
 			return
 		}
-		mediaType, filename, data, err := fetchMediaBytes(client, messageStore, retryCoordinator, archive, account, msgID, chatJID)
+		mediaType, filename, data, err := fetchMediaBytes(context.Background(), client, messageStore, retryCoordinator, archive, account, msgID, chatJID)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
@@ -3071,6 +3077,7 @@ func main() {
 		logger.Infof("R2 media archive disabled")
 	} else {
 		logger.Infof("R2 media archive enabled")
+		go runArchiveSweep(context.Background(), client, messageStore, archive, account, logger)
 	}
 
 	client.AddEventHandler(func(evt interface{}) {

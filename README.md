@@ -161,7 +161,7 @@ By default, just the metadata of the media is stored in the local database. The 
 
 #### Durable R2 media archive
 
-The Railway bridge can lazily archive decrypted media in a private Cloudflare R2 bucket. PostgreSQL continues to store messages and small archive metadata; media bytes stay in R2. On the first `/api/media` request, the bridge downloads from WhatsApp (requesting a phone re-upload when necessary), uploads the recovered bytes to R2, and records the private object key. Later requests read R2 first.
+The Railway bridge copies decrypted media to a private Cloudflare R2 bucket within about a minute of arrival, because WhatsApp drops files after roughly two weeks. It keeps every direct chat, plus groups we wrote in during the last 90 days and have not archived. Statuses, channels and other groups are never kept. PostgreSQL continues to store messages and small archive metadata; media bytes stay in R2. If a file is opened before it was copied, `/api/media` downloads it from WhatsApp (requesting a phone re-upload when necessary) and applies the same chat rule before keeping it. Later requests read R2 first.
 
 Set all four variables to enable archival, or leave all four unset to retain the WhatsApp-only behavior:
 

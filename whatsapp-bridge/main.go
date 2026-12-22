@@ -228,6 +228,16 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 	return err
 }
 
+// StoredUnderOther reports whether a message we are about to import already has
+// a row under the contact's other address (phone number or LID).
+func (store *MessageStore) StoredUnderOther(id, chatJID string, forms []string, isFromMe bool) bool {
+	var found bool
+	err := store.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM messages
+		WHERE id = $1 AND chat_jid = ANY($2) AND chat_jid <> $3 AND is_from_me = $4)`,
+		id, pq.Array(forms), chatJID, isFromMe).Scan(&found)
+	return err == nil && found
+}
+
 // SetQuote records which earlier message a reply quotes (WhatsApp's swipe-to-
 // reply) and returns the quote as stored. Our own copy of the quoted row wins
 // over the snippet carried in the reply: the snippet is sender-controlled, so a
@@ -3539,6 +3549,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 			continue
 		}
 		messageStore.StoreChat(chatJID, name, timestamp)
+		forms := chatForms(client, jid)
 
 		for _, msg := range messages {
 			if msg == nil || msg.Message == nil {
@@ -3578,6 +3589,11 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 			if t := msg.Message.GetMessageTimestamp(); t != 0 {
 				ts = time.Unix(int64(t), 0)
 			} else {
+				continue
+			}
+			// The phone files a chat under one address, we may have filed the live
+			// message under the other. A second row shows up as a double.
+			if messageStore.StoredUnderOther(msgID, chatJID, forms, isFromMe) {
 				continue
 			}
 			if err := messageStore.StoreMessage(msgID, chatJID, sender, content, ts, isFromMe,

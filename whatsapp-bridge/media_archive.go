@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"regexp"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -18,6 +19,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
 )
+
+var safeArchiveID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
 var errArchiveNotFound = errors.New("archive object not found")
 
@@ -131,8 +134,14 @@ func archiveObjectKey(account, chatJID, messageID, filename string) string {
 	digest := sha256.Sum256([]byte(chatJID))
 	chatHash := hex.EncodeToString(digest[:8])
 	cleanName := path.Base(strings.ReplaceAll(filename, "\\", "/"))
-	if cleanName == "." || cleanName == "/" || cleanName == "" {
+	if cleanName == "." || cleanName == ".." || cleanName == "/" || cleanName == "" {
 		cleanName = "media"
+	}
+	// The sender chooses the message ID. A raw "../" would leave this folder and
+	// could overwrite other files in the shared bucket.
+	if !safeArchiveID.MatchString(messageID) {
+		sum := sha256.Sum256([]byte(messageID))
+		messageID = "id-" + hex.EncodeToString(sum[:])
 	}
 	return path.Join("whatsapp", account, chatHash, messageID, cleanName)
 }

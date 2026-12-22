@@ -380,9 +380,29 @@ func (cli *Client) downloadMedia(ctx context.Context, url string) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
-	data, err := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
+	defer resp.Body.Close()
+	limit, capped := ctx.Value(maxDownloadKey{}).(int64)
+	if !capped {
+		return io.ReadAll(resp.Body)
+	}
+	if resp.ContentLength > limit {
+		return nil, ErrMediaTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err == nil && int64(len(data)) > limit {
+		return nil, ErrMediaTooLarge
+	}
 	return data, err
+}
+
+// Vita patch: the size a sender declares is not proof of what the server sends,
+// so an unattended download caps the bytes it really receives.
+type maxDownloadKey struct{}
+
+var ErrMediaTooLarge = errors.New("media is larger than the allowed download size")
+
+func WithMaxDownload(ctx context.Context, bytes int64) context.Context {
+	return context.WithValue(ctx, maxDownloadKey{}, bytes)
 }
 
 const mediaHMACLength = 10

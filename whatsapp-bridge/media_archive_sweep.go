@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"go.mau.fi/whatsmeow"
@@ -95,7 +96,8 @@ func sweepArchive(ctx context.Context, store *MessageStore, logger waLog.Logger,
 		if err != nil {
 			failed++
 			_ = store.StoreArchiveError(p.id, p.chatJID, err)
-			if shouldRetryMediaDownload(err) { // 403, 404 or 410: WhatsApp no longer has it.
+			// 403, 404 or 410 means WhatsApp no longer has it.
+			if shouldRetryMediaDownload(err) || errors.Is(err, whatsmeow.ErrMediaTooLarge) {
 				_ = store.stopArchiving(p)
 			}
 			continue
@@ -121,7 +123,7 @@ func runArchiveSweep(ctx context.Context, client *whatsmeow.Client, store *Messa
 			continue
 		}
 		saved, failed := sweepArchive(ctx, store, logger, func(ctx context.Context, p pendingArchive) error {
-			_, _, _, err := fetchMediaBytes(ctx, client, store, nil, archive, account, p.id, p.chatJID)
+			_, _, _, err := fetchMediaBytes(whatsmeow.WithMaxDownload(ctx, archiveMaxBytes), client, store, nil, archive, account, p.id, p.chatJID)
 			return err
 		})
 		if saved+failed > 0 {

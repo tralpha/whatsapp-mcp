@@ -102,3 +102,12 @@ func TestStoreRecoveredMediaPersistsObjectMetadata(t *testing.T) {
 		t.Fatalf("archive metadata not persisted: put=%q key=%q etag=%q", archive.putKey, store.savedKey, store.savedETag)
 	}
 }
+
+func TestArchiveObjectKeyCannotLeaveItsFolder(t *testing.T) {
+	for _, bad := range [][2]string{{"../../../../db-archive/x", "a.jpg"}, {"..", "a.jpg"}, {"ABC", ".."}, {"ABC", "../../x"}, {"a/b", `..\..\x`}, {"", ""}} {
+		key := archiveObjectKey("hk", "chat@lid", bad[0], bad[1])
+		if parts := strings.Split(key, "/"); len(parts) != 5 || parts[0] != "whatsapp" || parts[1] != "hk" || strings.Contains(key, "..") {
+			t.Fatalf("%q escaped to %s", bad, key)
+		}
+	}
+}

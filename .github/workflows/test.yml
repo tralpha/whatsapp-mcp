@@ -1,0 +1,36 @@
+# Vets, builds and tests the bridge, plus the vendored whatsmeow package it patches.
+name: Test bridge
+
+on:
+  push:
+    branches: [main]
+    paths: ["whatsapp-bridge/**", ".github/workflows/test.yml"]
+  pull_request:
+    paths: ["whatsapp-bridge/**", ".github/workflows/test.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: whatsapp-bridge
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: whatsapp-bridge/go.mod
+          cache-dependency-path: whatsapp-bridge/go.sum
+      - run: go vet .
+      - run: go build -o /dev/null .
+      - run: go test .
+      - run: go test .
+        working-directory: whatsapp-bridge/third_party/whatsmeow

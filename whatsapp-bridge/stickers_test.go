@@ -2,6 +2,10 @@ package main
 
 import (
 	"bytes"
+	"image"
+	"image/png"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -70,10 +74,11 @@ func TestStickerStorage(t *testing.T) {
 	if err := store.StoreMessage("S1", chat, "111", "", now, false, "sticker", "sticker_1.was", "https://x.net/a", []byte("k"), []byte("s"), []byte("e"), 9); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetThumbnail("S1", chat, []byte("png")); err != nil {
+	still := testPNG(t)
+	if err := store.SetThumbnail("S1", chat, "111", false, still); err != nil {
 		t.Fatal(err)
 	}
-	if got := store.Thumbnail("S1", chat); !bytes.Equal(got, []byte("png")) {
+	if got := store.Thumbnail("S1", chat); !bytes.Equal(got, still) {
 		t.Fatalf("thumbnail %q", got)
 	}
 	if got := store.Thumbnail("missing", chat); got != nil {
@@ -88,5 +93,81 @@ func TestStickerStorage(t *testing.T) {
 	pending, err := store.PendingArchives(10)
 	if err != nil || len(pending) != 1 || pending[0].id != "S1" {
 		t.Fatalf("a sticker is not archived: %v %v", pending, err)
+	}
+}
+
+func testPNG(t *testing.T) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	if err := png.Encode(&b, image.NewGray(image.Rect(0, 0, 8, 8))); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+// The sender chooses the message ID. In a group, a reused one must not put
+// somebody else's picture on a message that is already there.
+func TestThumbnailBelongsToItsSticker(t *testing.T) {
+	store := testStore(t)
+	const chat = "120@g.us"
+	still := testPNG(t)
+	save := func(id, sender string, mine bool, kind, name, sha string) {
+		t.Helper()
+		if err := store.StoreMessage(id, chat, sender, "", time.Now(), mine, kind, name, "https://x.net/a", []byte("k"), []byte(sha), []byte("e"), 9); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("PHOTO", "ann", false, "image", "image_1.jpg", "a")
+	save("WEBP", "ann", false, "sticker", "sticker_1.webp", "b")
+	save("VECTOR", "ann", false, "sticker", "sticker_1.was", "c")
+	save("MINE", "me", true, "sticker", "sticker_1.was", "d")
+	refused := func(why, id, sender string, png []byte) {
+		t.Helper()
+		_ = store.SetThumbnail(id, chat, sender, false, png)
+		if store.Thumbnail(id, chat) != nil {
+			t.Errorf("%s got a thumbnail", why)
+		}
+	}
+	refused("a photo", "PHOTO", "ann", still)
+	refused("a webp sticker", "WEBP", "ann", still)
+	refused("somebody else's sticker", "VECTOR", "bob", still)
+	refused("our own sticker", "MINE", "me", still)
+	refused("a file that is not a PNG", "VECTOR", "ann", []byte("<svg onload=alert(1)>"))
+	refused("an oversized PNG", "VECTOR", "ann", append(bytes.Clone(still), make([]byte, maxStickerBytes)...))
+
+	if err := store.SetThumbnail("VECTOR", chat, "ann", false, still); err != nil || store.Thumbnail("VECTOR", chat) == nil {
+		t.Fatal("the real thumbnail was refused", err)
+	}
+	// Another member reusing the ID changes nothing, neither file nor sender.
+	save("VECTOR", "bob", false, "sticker", "sticker_2.was", "z")
+	if sender, _, _ := store.GetMessageSource("VECTOR", chat); sender != "ann" || store.Thumbnail("VECTOR", chat) == nil {
+		t.Fatal("another member replaced a stored message")
+	}
+	save("MINE", "bob", false, "sticker", "sticker_2.was", "z")
+	if _, mine, _ := store.GetMessageSource("MINE", chat); !mine {
+		t.Fatal("another member replaced our own message")
+	}
+	// The same delivery twice keeps the still, another file drops it.
+	save("VECTOR", "ann", false, "sticker", "sticker_3.was", "c")
+	if store.Thumbnail("VECTOR", chat) == nil {
+		t.Fatal("a second delivery lost the thumbnail")
+	}
+	save("VECTOR", "ann", false, "sticker", "sticker_4.was", "y")
+	if store.Thumbnail("VECTOR", chat) != nil {
+		t.Fatal("the old thumbnail stands in for a new file")
+	}
+}
+
+// Files were cached by chat and name: every sticker we send has the same name,
+// and a document's name is chosen by its sender.
+func TestMediaCachePathFollowsTheFile(t *testing.T) {
+	a, b := mediaCachePath([]byte("a"), "sticker.webp"), mediaCachePath([]byte("b"), "sticker.webp")
+	if a == b || a != mediaCachePath([]byte("a"), "sticker.webp") || !strings.HasSuffix(a, ".webp") {
+		t.Fatal(a, b)
+	}
+	for _, name := range []string{"../../etc/passwd", "/etc/x.sh", "..", "a/../../b.pdf", ""} {
+		if got := mediaCachePath([]byte("a"), name); filepath.Dir(got) != filepath.Dir(a) || filepath.Clean(got) != got {
+			t.Errorf("%q escapes to %s", name, got)
+		}
 	}
 }

@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"image/png"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -16,7 +20,11 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const maxStickerBytes = 1 << 20 // WhatsApp's own limit is 500 KB for an animated one.
+const (
+	maxStickerBytes   = 1 << 20 // WhatsApp's own limit is 500 KB for an animated one.
+	maxThumbnailBytes = 256 << 10
+	isVectorSticker   = `media_type = 'sticker' AND filename LIKE '%.was'`
+)
 
 // stickerOf returns the sticker in a message. Live events arrive unwrapped,
 // history sync still has WhatsApp's wrapper around vector stickers.
@@ -39,19 +47,26 @@ func stickerFilename(s *waProto.StickerMessage) string {
 
 func vectorSticker(filename string) bool { return strings.HasSuffix(filename, ".was") }
 
-// SetThumbnail keeps the still picture WhatsApp sends along with a vector sticker.
-func (store *MessageStore) SetThumbnail(id, chatJID string, png []byte) error {
-	if len(png) == 0 {
+// SetThumbnail keeps the still picture WhatsApp sends along with a vector
+// sticker. The sender chooses the message ID, so it only ever lands on that
+// sender's own vector sticker.
+func (store *MessageStore) SetThumbnail(id, chatJID, sender string, mine bool, still []byte) error {
+	if len(still) == 0 || len(still) > maxThumbnailBytes {
 		return nil
 	}
-	_, err := store.db.Exec(`UPDATE messages SET thumbnail = $3 WHERE id = $1 AND chat_jid = $2`, id, chatJID, png)
+	if _, err := png.DecodeConfig(bytes.NewReader(still)); err != nil {
+		return nil
+	}
+	_, err := store.db.Exec(`UPDATE messages SET thumbnail = $5 WHERE id = $1 AND chat_jid = $2
+		AND is_from_me = $4 AND (is_from_me OR sender = $3) AND `+isVectorSticker, id, chatJID, sender, mine, still)
 	return err
 }
 
+// Thumbnail is the still picture of a vector sticker, nil for anything else.
 func (store *MessageStore) Thumbnail(id, chatJID string) []byte {
-	var png []byte
-	_ = store.db.QueryRow(`SELECT thumbnail FROM messages WHERE id = $1 AND chat_jid = $2`, id, chatJID).Scan(&png)
-	return png
+	var still []byte
+	_ = store.db.QueryRow(`SELECT thumbnail FROM messages WHERE id = $1 AND chat_jid = $2 AND `+isVectorSticker, id, chatJID).Scan(&still)
+	return still
 }
 
 // webpInfo reads the size of a WebP picture and whether it moves.
@@ -150,4 +165,14 @@ func whatsAppMediaType(kind string) (whatsmeow.MediaType, error) {
 		return whatsmeow.MediaDocument, nil
 	}
 	return "", fmt.Errorf("unsupported media type: %s", kind)
+}
+
+// mediaCachePath names a downloaded file by its contents. Names repeat within a
+// chat, and a document's name is chosen by its sender.
+func mediaCachePath(sha []byte, filename string) string {
+	ext := filepath.Ext(filename)
+	if len(ext) < 2 || len(ext) > 12 {
+		ext = ""
+	}
+	return filepath.Join("/tmp/whatsapp-media", hex.EncodeToString(sha)+ext)
 }

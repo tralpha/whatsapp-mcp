@@ -223,7 +223,10 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 			media_key = EXCLUDED.media_key,
 			file_sha256 = EXCLUDED.file_sha256,
 			file_enc_sha256 = EXCLUDED.file_enc_sha256,
-			file_length = EXCLUDED.file_length`,
+			file_length = EXCLUDED.file_length,
+			thumbnail = CASE WHEN messages.file_sha256 = EXCLUDED.file_sha256 THEN messages.thumbnail END
+		-- The sender chooses the ID: another group member cannot replace a row.
+		WHERE messages.is_from_me = EXCLUDED.is_from_me AND (messages.is_from_me OR messages.sender = EXCLUDED.sender)`,
 		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
 	)
 	return err
@@ -1616,7 +1619,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	); err != nil {
 		logger.Warnf("Failed to store message: %v", err)
 	}
-	if err := messageStore.SetThumbnail(msg.Info.ID, chatJID, stickerOf(msg.Message).GetPngThumbnail()); err != nil {
+	if err := messageStore.SetThumbnail(msg.Info.ID, chatJID, sender, msg.Info.IsFromMe, stickerOf(msg.Message).GetPngThumbnail()); err != nil {
 		logger.Warnf("SetThumbnail %s: %v", msg.Info.ID, err)
 	}
 	q, err := messageStore.SetQuote(msg.Info.ID, chatJID, extractQuote(msg.Message))
@@ -1827,34 +1830,24 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	var fileLength uint64
 	var err error
 
-	chatDir := fmt.Sprintf("/tmp/whatsapp-media/%s", strings.ReplaceAll(chatJID, ":", "_"))
-	localPath := ""
-
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, err = messageStore.GetMediaInfo(messageID, chatJID)
 	if err != nil {
-		err = messageStore.db.QueryRow(
-			`SELECT media_type, filename FROM messages WHERE id = $1 AND chat_jid = $2`,
-			messageID, chatJID,
-		).Scan(&mediaType, &filename)
-		if err != nil {
-			return false, "", "", "", fmt.Errorf("failed to find message: %v", err)
-		}
+		return false, "", "", "", fmt.Errorf("failed to find message: %v", err)
 	}
 	if mediaType == "" {
 		return false, "", "", "", fmt.Errorf("not a media message")
 	}
-	if err := os.MkdirAll(chatDir, 0o755); err != nil {
-		return false, "", "", "", fmt.Errorf("failed to create chat directory: %v", err)
+	if len(fileSHA256) == 0 {
+		return false, "", "", "", fmt.Errorf("incomplete media information for download")
 	}
-	localPath = fmt.Sprintf("%s/%s", chatDir, filename)
-	absPath, err := filepath.Abs(localPath)
-	if err != nil {
-		return false, "", "", "", fmt.Errorf("failed to get absolute path: %v", err)
+	localPath := mediaCachePath(fileSHA256, filename)
+	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+		return false, "", "", "", fmt.Errorf("failed to create media directory: %v", err)
 	}
 	if _, err := os.Stat(localPath); err == nil {
-		return true, mediaType, filename, absPath, nil
+		return true, mediaType, filename, localPath, nil
 	}
-	if url == "" || len(mediaKey) == 0 || len(fileSHA256) == 0 || len(fileEncSHA256) == 0 || fileLength == 0 {
+	if url == "" || len(mediaKey) == 0 || len(fileEncSHA256) == 0 || fileLength == 0 {
 		return false, "", "", "", fmt.Errorf("incomplete media information for download")
 	}
 	directPath := extractDirectPathFromURL(url)
@@ -1874,7 +1867,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	if err := os.WriteFile(localPath, mediaData, 0o644); err != nil {
 		return false, "", "", "", fmt.Errorf("failed to save media file: %v", err)
 	}
-	return true, mediaType, filename, absPath, nil
+	return true, mediaType, filename, localPath, nil
 }
 
 // fetchMediaBytes fetches + decrypts media for a message and returns it as raw bytes.
@@ -3620,7 +3613,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength); err == nil {
 				syncedCount++
 				_, _ = messageStore.SetQuote(msgID, chatJID, extractQuote(msg.Message.GetMessage()))
-				_ = messageStore.SetThumbnail(msgID, chatJID, stickerOf(msg.Message.GetMessage()).GetPngThumbnail())
+				_ = messageStore.SetThumbnail(msgID, chatJID, sender, isFromMe, stickerOf(msg.Message.GetMessage()).GetPngThumbnail())
 			}
 		}
 	}

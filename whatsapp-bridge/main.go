@@ -1655,7 +1655,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		logger.Warnf("Refused a message that reuses the ID of another sender's message: %s", msg.Info.ID)
 		return
 	}
-	// Only the ID of the quoted message unless our own copy confirms the rest.
+	// Without a stored row the quoted text is unchecked, so only its ID goes out.
 	q := quote{ID: pgText(extractQuote(msg.Message).ID)}
 	if stored {
 		if err := messageStore.SetThumbnail(msg.Info.ID, chatJID, sender, msg.Info.IsFromMe, stickerOf(msg.Message).GetPngThumbnail()); err != nil {

@@ -126,6 +126,7 @@ func NewMessageStore(dsn string) (*MessageStore, error) {
 		ALTER TABLE messages ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ;
 		ALTER TABLE messages ADD COLUMN IF NOT EXISTS read_at TIMESTAMPTZ;
 		ALTER TABLE messages ADD COLUMN IF NOT EXISTS played_at TIMESTAMPTZ;
+		ALTER TABLE messages ADD COLUMN IF NOT EXISTS thumbnail BYTEA;
 		CREATE TABLE IF NOT EXISTS calls (
 			call_id TEXT PRIMARY KEY,
 			from_jid TEXT NOT NULL,
@@ -290,8 +291,8 @@ func extractQuote(msg *waProto.Message) quote {
 		ci = msg.GetAudioMessage().GetContextInfo()
 	case msg.GetDocumentMessage() != nil:
 		ci = msg.GetDocumentMessage().GetContextInfo()
-	case msg.GetStickerMessage() != nil:
-		ci = msg.GetStickerMessage().GetContextInfo()
+	case stickerOf(msg) != nil:
+		ci = stickerOf(msg).GetContextInfo()
 	}
 	if ci.GetStanzaID() == "" {
 		return quote{}
@@ -333,7 +334,7 @@ func (store *MessageStore) RecordReceipt(ids, chats []string, rt types.ReceiptTy
 func (store *MessageStore) UnreadInbound(chatJID string) (map[string][]string, error) {
 	rows, err := store.db.Query(
 		`SELECT m.id, m.sender FROM messages m LEFT JOIN chats c ON c.jid = m.chat_jid
-		 WHERE m.chat_jid = $1 AND NOT m.is_from_me AND m.deleted_at IS NULL
+		 WHERE m.chat_jid = $1 AND NOT m.is_from_me AND m.deleted_at IS NULL AND m.`+realMessage+`
 		   AND m.timestamp > COALESCE(c.last_read_at, '-infinity')
 		 ORDER BY m.timestamp`, chatJID)
 	if err != nil {
@@ -490,7 +491,7 @@ func (store *MessageStore) GetMessages(chatJID string, limit int) ([]Message, er
 // BuildHistorySyncRequest needs. Empty id means the chat has no rows yet.
 func (store *MessageStore) GetLatestMessageAnchor(chatJID string) (id string, isFromMe bool, ts time.Time, err error) {
 	err = store.db.QueryRow(
-		`SELECT id, is_from_me, timestamp FROM messages WHERE chat_jid = $1 ORDER BY timestamp DESC LIMIT 1`,
+		`SELECT id, is_from_me, timestamp FROM messages WHERE chat_jid = $1 AND `+realMessage+` ORDER BY timestamp DESC LIMIT 1`,
 		chatJID,
 	).Scan(&id, &isFromMe, &ts)
 	if err == sql.ErrNoRows {
@@ -807,7 +808,7 @@ func (store *MessageStore) RecordCallReject(callID string, ts time.Time) error {
 type MissedCall struct {
 	FromJID, Creator, Media string
 	IsGroup                 bool
-	OfferedAt               time.Time
+	OfferedAt, EndedAt      time.Time
 }
 
 // RecordCallTerminate stamps the moment the call ended + its reason, and
@@ -837,7 +838,7 @@ func (store *MessageStore) RecordCallTerminate(callID, reason string, ts time.Ti
 	if err != nil {
 		return nil, err
 	}
-	mc.Creator, mc.Media, mc.OfferedAt = creator.String, media.String, offered.Time
+	mc.Creator, mc.Media, mc.OfferedAt, mc.EndedAt = creator.String, media.String, offered.Time, endedAt(ts, offered.Time)
 	return &mc, nil
 }
 
@@ -1445,6 +1446,10 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 		return "document", filename,
 			doc.GetURL(), doc.GetMediaKey(), doc.GetFileSHA256(), doc.GetFileEncSHA256(), doc.GetFileLength()
 	}
+	if st := stickerOf(msg); st != nil {
+		return "sticker", stickerFilename(st),
+			st.GetURL(), st.GetMediaKey(), st.GetFileSHA256(), st.GetFileEncSHA256(), st.GetFileLength()
+	}
 	return "", "", "", nil, nil, nil, 0
 }
 
@@ -1473,6 +1478,11 @@ func notifyMissedCall(client *whatsmeow.Client, store *MessageStore, logger waLo
 		ts = time.Now()
 	}
 	fmt.Printf("[%s] ☎  missed %s call from %s (%s)\n", ts.Format("2006-01-02 15:04:05"), kind, name, from.User)
+	if !mc.IsGroup {
+		if err := store.StoreMissedCall(callID, chatJID, name, mc); err != nil {
+			logger.Warnf("StoreMissedCall %s: %v", callID, err)
+		}
+	}
 	fireWebhook(WebhookPayload{
 		Account:    account,
 		MessageID:  "call:" + callID,
@@ -1589,6 +1599,12 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 
 	content := extractTextContent(msg.Message)
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg.Message)
+	if !msg.Info.IsFromMe {
+		// Whatever arrived ends "typing", once it is stored and can be read.
+		defer func() {
+			live.arrived(chatForms(client, msg.Info.Chat), msg.Info.IsGroup, sender, msg.Info.SenderAlt.User)
+		}()
+	}
 
 	if content == "" && mediaType == "" {
 		return
@@ -1599,6 +1615,9 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
 	); err != nil {
 		logger.Warnf("Failed to store message: %v", err)
+	}
+	if err := messageStore.SetThumbnail(msg.Info.ID, chatJID, stickerOf(msg.Message).GetPngThumbnail()); err != nil {
+		logger.Warnf("SetThumbnail %s: %v", msg.Info.ID, err)
 	}
 	q, err := messageStore.SetQuote(msg.Info.ID, chatJID, extractQuote(msg.Message))
 	if err != nil {
@@ -1839,18 +1858,9 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return false, "", "", "", fmt.Errorf("incomplete media information for download")
 	}
 	directPath := extractDirectPathFromURL(url)
-	var waMediaType whatsmeow.MediaType
-	switch mediaType {
-	case "image":
-		waMediaType = whatsmeow.MediaImage
-	case "video":
-		waMediaType = whatsmeow.MediaVideo
-	case "audio":
-		waMediaType = whatsmeow.MediaAudio
-	case "document":
-		waMediaType = whatsmeow.MediaDocument
-	default:
-		return false, "", "", "", fmt.Errorf("unsupported media type: %s", mediaType)
+	waMediaType, err := whatsAppMediaType(mediaType)
+	if err != nil {
+		return false, "", "", "", err
 	}
 	downloader := &MediaDownloader{
 		URL: url, DirectPath: directPath, MediaKey: mediaKey,
@@ -1883,18 +1893,9 @@ func fetchMediaBytes(ctx context.Context, client *whatsmeow.Client, messageStore
 	if url == "" || len(mediaKey) == 0 || len(fileSHA256) == 0 || len(fileEncSHA256) == 0 || fileLength == 0 {
 		return "", "", nil, fmt.Errorf("incomplete media metadata; cannot decrypt")
 	}
-	var wt whatsmeow.MediaType
-	switch mt {
-	case "image":
-		wt = whatsmeow.MediaImage
-	case "video":
-		wt = whatsmeow.MediaVideo
-	case "audio":
-		wt = whatsmeow.MediaAudio
-	case "document":
-		wt = whatsmeow.MediaDocument
-	default:
-		return "", "", nil, fmt.Errorf("unsupported media type: %s", mt)
+	wt, err := whatsAppMediaType(mt)
+	if err != nil {
+		return "", "", nil, err
 	}
 	downloader := &MediaDownloader{
 		URL: url, DirectPath: extractDirectPathFromURL(url), MediaKey: mediaKey,
@@ -1977,6 +1978,8 @@ func mimeForMediaType(mediaType, filename string) string {
 		return "video/mp4"
 	case strings.HasSuffix(lower, ".ogg"):
 		return "audio/ogg"
+	case strings.HasSuffix(lower, ".webp"):
+		return "image/webp"
 	}
 	switch mediaType {
 	case "image":
@@ -2069,6 +2072,9 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, retry
 		}
 		_ = json.NewEncoder(w).Encode(SendMessageResponse{Success: success, Message: message, MessageID: messageID})
 	})
+
+	mux.HandleFunc("/api/send-sticker", handleSendSticker(client, messageStore))
+	mux.HandleFunc("/api/live", handleLive(client, waLog.Stdout("Live", "WARN", true)))
 
 	// /api/react — react to a message with an emoji (tap-and-hold ❤️).
 	// An empty "reaction" clears a previously sent reaction (whatsmeow's
@@ -2761,6 +2767,11 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, retry
 			http.Error(w, "message_id and chat_jid required", http.StatusBadRequest)
 			return
 		}
+		if png := messageStore.Thumbnail(msgID, chatJID); png != nil {
+			w.Header().Set("Content-Type", "image/png") // A vector sticker: its still picture.
+			_, _ = w.Write(png)
+			return
+		}
 		mediaType, filename, data, err := fetchMediaBytes(context.Background(), client, messageStore, retryCoordinator, archive, account, msgID, chatJID)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
@@ -3110,6 +3121,12 @@ func main() {
 			if err := client.SendPresence(context.Background(), types.PresenceAvailable); err != nil {
 				logger.Warnf("SendPresence(available): %v", err)
 			}
+			live.reset()
+			if n, err := messageStore.BackfillMissedCalls([]string{client.Store.ID.User, client.Store.LID.User}); err != nil {
+				logger.Warnf("BackfillMissedCalls: %v", err)
+			} else if n > 0 {
+				logger.Infof("Added %d earlier missed calls to their chats", n)
+			}
 		case *events.OfflineSyncCompleted:
 			logger.Infof("Offline sync completed — requesting phone history backfill for recent chats")
 			go requestRecentHistoryBackfill(client, messageStore, logger, 100, 0, 100)
@@ -3129,14 +3146,14 @@ func main() {
 			// noticed a day later). reconnectWatchdog is the backstop; this
 			// event only exists so the outage is visible in the logs.
 			logger.Warnf("Disconnected from WhatsApp — watchdog will redial")
+			live.reset()
 		case *events.LoggedOut:
 			logger.Warnf("Device logged out (reason: %v). Restart bridge or wait for auto-reconnect.", v.Reason)
 		case *events.CallOffer:
-			// 1:1 incoming call. Media type not in BasicCallMeta; leave blank (filled
-			// by CallOfferNotice when that also fires for same call_id).
+			// 1:1 incoming call.
 			if err := messageStore.RecordCallOffer(
 				v.CallID, v.From.String(), v.CallCreator.String(),
-				"", v.RemotePlatform, v.RemoteVersion, false, v.Timestamp,
+				callMedia(v.Data), v.RemotePlatform, v.RemoteVersion, false, v.Timestamp,
 			); err != nil {
 				logger.Warnf("RecordCallOffer: %v", err)
 			}
@@ -3176,6 +3193,9 @@ func main() {
 				logger.Warnf("RecordPresence: %v", err)
 			}
 			notifyPresence(jid)
+			live.seen(jid, !v.Unavailable, v.LastSeen)
+		case *events.ChatPresence:
+			recordTyping(client, v)
 		case *events.Receipt:
 			// A read/played receipt in status@broadcast from someone else means they
 			// viewed OUR status (see isStatusView). Capture is forward-only.
@@ -3600,6 +3620,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength); err == nil {
 				syncedCount++
 				_, _ = messageStore.SetQuote(msgID, chatJID, extractQuote(msg.Message.GetMessage()))
+				_ = messageStore.SetThumbnail(msgID, chatJID, stickerOf(msg.Message.GetMessage()).GetPngThumbnail())
 			}
 		}
 	}

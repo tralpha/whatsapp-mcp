@@ -43,7 +43,7 @@ func (store *MessageStore) ShouldArchive(id, chatJID string) bool {
 func (store *MessageStore) PendingArchives(limit int) ([]pendingArchive, error) {
 	rows, err := store.db.Query(`SELECT m.id, m.chat_jid FROM messages m
 		WHERE m.timestamp > NOW() - INTERVAL '30 days' AND m.archive_key IS NULL
-		AND m.media_type IN ('image','video','audio','document') AND COALESCE(m.url, '') <> ''
+		AND m.media_type IN ('image','video','audio','document','sticker') AND COALESCE(m.url, '') <> ''
 		AND m.media_key IS NOT NULL AND m.file_length BETWEEN 1 AND $1
 		AND m.archive_attempts < $2 AND (m.archive_tried_at IS NULL
 			OR m.archive_tried_at < NOW() - m.archive_attempts * m.archive_attempts * INTERVAL '15 minutes')

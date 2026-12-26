@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -156,6 +159,42 @@ func TestUnstorableTextIsCleaned(t *testing.T) {
 	}
 }
 
+// Nothing a sender puts in a message may make storing it fail: a storage error
+// must mean a database problem.
+func TestSenderCannotForceAStorageError(t *testing.T) {
+	store := testStore(t)
+	const chat = "777@lid"
+	noise := make([]byte, 3000) // Incompressible, so past what an index entry holds.
+	_, _ = rand.Read(noise)
+	odd := []byte{0, 0xff}
+	for i, c := range []struct {
+		id, text, name, link string
+		size                 uint64
+		stored               bool
+		kept                 int64
+	}{
+		{"PLAIN", "a", "a.pdf", "u", 9, true, 9},
+		{"LARGEST", "a", "a.pdf", "u", math.MaxInt64, true, math.MaxInt64},
+		{"TOO-LARGE", "a", "a.pdf", "u", math.MaxInt64 + 1, true, 0},
+		{"ODD-TEXT", "a\x00\xff", "\xff\x00", "\x00\xff", math.MaxUint64, true, 0},
+		{"NUL\x00", "a", "", "", 0, false, 0},
+		{"BAD\xff", "a", "", "", 0, false, 0},
+		{hex.EncodeToString(noise), "a", "", "", 0, false, 0},
+	} {
+		stored, err := store.StoreMessage(c.id, chat, "777", c.text, time.Now(), false, "document", c.name, c.link, odd, odd, odd, c.size)
+		if err != nil || stored != c.stored {
+			t.Errorf("case %d: stored %v, error %v", i, stored, err)
+			continue
+		}
+		var size int64
+		if stored {
+			if err := store.db.QueryRow(`SELECT file_length FROM messages WHERE id=$1`, c.id).Scan(&size); err != nil || size != c.kept {
+				t.Errorf("case %d: file length %d, want %d, %v", i, size, c.kept, err)
+			}
+		}
+	}
+}
+
 func TestHistoryAuthor(t *testing.T) {
 	group, direct := types.NewJID("120", types.GroupServer), types.NewJID("777", types.HiddenUserServer)
 	key := func(p string) *waCommon.MessageKey { return &waCommon.MessageKey{Participant: &p} }
@@ -191,10 +230,11 @@ func TestRefusedMessageStopsBeforeTheWebhook(t *testing.T) {
 	if err := store.StoreChat(group.String(), "Fixture group", time.Now()); err != nil {
 		t.Fatal(err)
 	}
+	id := "SAME"
 	deliver := func(sender, text, quoted string) {
 		t.Helper()
 		handleMessage(client, store, &events.Message{
-			Info: types.MessageInfo{ID: "SAME", Timestamp: time.Now(),
+			Info: types.MessageInfo{ID: id, Timestamp: time.Now(),
 				MessageSource: types.MessageSource{Chat: group, Sender: types.NewJID(sender, types.HiddenUserServer), IsGroup: true}},
 			Message: &waProto.Message{ExtendedTextMessage: &waProto.ExtendedTextMessage{Text: proto.String(text),
 				ContextInfo: &waProto.ContextInfo{StanzaID: proto.String(quoted), Participant: proto.String("5@lid"),
@@ -228,6 +268,10 @@ func TestRefusedMessageStopsBeforeTheWebhook(t *testing.T) {
 	}
 	deliver("777", "real", "Q1") // WhatsApp delivering it again.
 	announced(true)
+	id = "SAME\x00"
+	deliver("888", "an ID no database takes", "Q2")
+	announced(false)
+	id = "SAME"
 
 	if _, err := store.db.Exec(`ALTER TABLE messages RENAME TO away`); err != nil {
 		t.Fatal(err)

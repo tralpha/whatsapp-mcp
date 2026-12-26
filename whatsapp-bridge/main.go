@@ -226,12 +226,18 @@ func pgText(s string) string {
 
 // StoreMessage reports whether the row was written. The sender chooses the ID,
 // so a message reusing somebody else's is refused: callers must then leave the
-// existing row alone.
+// existing row alone. Nothing else the sender writes may make the insert fail,
+// so an error means a database problem.
 func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
 	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) (bool, error) {
 	content, filename, url = pgText(content), pgText(filename), pgText(url)
-	if content == "" && mediaType == "" {
+	// 160 is what the inbox accepts, and WhatsApp's own IDs are far shorter. An
+	// index entry holds about 2700 bytes, so a very long ID could not be stored.
+	if content == "" && mediaType == "" || len(id) > 160 || id != pgText(id) {
 		return false, nil
+	}
+	if fileLength > math.MaxInt64 {
+		fileLength = 0
 	}
 	res, err := store.db.Exec(
 		`INSERT INTO messages
@@ -1652,7 +1658,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	if err != nil {
 		logger.Warnf("Failed to store message: %v", err)
 	} else if !stored {
-		logger.Warnf("Refused a message that reuses the ID of another sender's message: %s", msg.Info.ID)
+		logger.Warnf("Refused a message whose ID is unusable or belongs to another sender's message: %.200q", msg.Info.ID)
 		return
 	}
 	// Without a stored row the quoted text is unchecked, so only its ID goes out.

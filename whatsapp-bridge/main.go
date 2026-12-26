@@ -202,13 +202,25 @@ func (store *MessageStore) UpdateLastRead(chatJID string, readAt time.Time) erro
 	return err
 }
 
-// Store a message in the database (Postgres upsert).
+// samePerson compares two stored senders. One person appears as a LID or a phone
+// number, bare or as a full JID (history sync), and old group rows can name
+// nobody. Between two people only is_from_me tells them apart.
+func samePerson(a, b, chat string) string {
+	user := func(col string) string { return `split_part(split_part(COALESCE(` + col + `, ''), '@', 1), ':', 1)` }
+	return `(` + chat + ` LIKE '%@lid' OR ` + chat + ` LIKE '%@s.whatsapp.net'
+		OR ` + user(a) + ` IN ('', split_part(` + chat + `, '@', 1), ` + user(b) + `)
+		OR EXISTS (SELECT 1 FROM whatsmeow_lid_map x WHERE (x.lid, x.pn) IN ((` + user(a) + `, ` + user(b) + `), (` + user(b) + `, ` + user(a) + `))))`
+}
+
+// StoreMessage reports whether the row was written. The sender chooses the ID,
+// so a message reusing somebody else's is refused: callers must then leave the
+// existing row alone.
 func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
-	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) error {
+	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) (bool, error) {
 	if content == "" && mediaType == "" {
-		return nil
+		return false, nil
 	}
-	_, err := store.db.Exec(
+	res, err := store.db.Exec(
 		`INSERT INTO messages
 		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
@@ -225,11 +237,14 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 			file_enc_sha256 = EXCLUDED.file_enc_sha256,
 			file_length = EXCLUDED.file_length,
 			thumbnail = CASE WHEN messages.file_sha256 = EXCLUDED.file_sha256 THEN messages.thumbnail END
-		-- The sender chooses the ID: another group member cannot replace a row.
-		WHERE messages.is_from_me = EXCLUDED.is_from_me AND (messages.is_from_me OR messages.sender = EXCLUDED.sender)`,
+		WHERE messages.is_from_me = EXCLUDED.is_from_me AND (messages.is_from_me OR `+samePerson("messages.sender", "EXCLUDED.sender", "messages.chat_jid")+`)`,
 		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
 	)
-	return err
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 // StoredUnderOther reports whether a message we are about to import already has
@@ -432,7 +447,7 @@ func (store *MessageStore) ApplyEdit(id, chatJID, content string, at time.Time, 
 	_, err := store.db.Exec(
 		`UPDATE messages SET original_content = COALESCE(original_content, content),
 		 content = $3, edited_at = $4
-		 WHERE id = $1 AND chat_jid = $2 AND is_from_me = $5 AND (is_from_me OR sender = $6)`,
+		 WHERE id = $1 AND chat_jid = $2 AND is_from_me = $5 AND (is_from_me OR `+samePerson("sender", "$6", "chat_jid")+`)`,
 		id, chatJID, content, at, fromMe, sender)
 	return err
 }
@@ -444,7 +459,7 @@ func (store *MessageStore) ApplyEdit(id, chatJID, content string, at time.Time, 
 func (store *MessageStore) MarkDeleted(id, chatJID string, at time.Time, fromMe bool, sender string, asAdmin bool) error {
 	_, err := store.db.Exec(
 		`UPDATE messages SET deleted_at = $3
-		 WHERE id = $1 AND chat_jid = $2 AND ($6 OR (is_from_me = $4 AND (is_from_me OR sender = $5)))`,
+		 WHERE id = $1 AND chat_jid = $2 AND ($6 OR (is_from_me = $4 AND (is_from_me OR `+samePerson("sender", "$5", "chat_jid")+`)))`,
 		id, chatJID, at, fromMe, sender, asAdmin)
 	return err
 }
@@ -1370,11 +1385,13 @@ func persistOutbound(client *whatsmeow.Client, store *MessageStore, msgID string
 	if location == "" {
 		location = upload.DirectPath
 	}
-	if err := store.StoreMessage(
+	if stored, err := store.StoreMessage(
 		msgID, chatJID.String(), sender, content, time.Now(), true,
 		mediaType, filename, location, upload.MediaKey, upload.FileSHA256, upload.FileEncSHA256, upload.FileLength,
 	); err != nil {
 		fmt.Printf("[send] persist outbound %s failed: %v\n", msgID, err)
+	} else if !stored {
+		fmt.Printf("[send] persist outbound %s refused: the ID belongs to another message\n", msgID)
 	}
 }
 
@@ -1613,11 +1630,15 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		return
 	}
 
-	if err := messageStore.StoreMessage(
+	stored, err := messageStore.StoreMessage(
 		msg.Info.ID, chatJID, sender, content, msg.Info.Timestamp, msg.Info.IsFromMe,
 		mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
-	); err != nil {
+	)
+	if err != nil {
 		logger.Warnf("Failed to store message: %v", err)
+	} else if !stored {
+		logger.Warnf("Refused a message that reuses the ID of another sender's message: %s", msg.Info.ID)
+		return
 	}
 	if err := messageStore.SetThumbnail(msg.Info.ID, chatJID, sender, msg.Info.IsFromMe, stickerOf(msg.Message).GetPngThumbnail()); err != nil {
 		logger.Warnf("SetThumbnail %s: %v", msg.Info.ID, err)
@@ -3609,8 +3630,8 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 			if messageStore.StoredUnderOther(msgID, chatJID, forms, isFromMe) {
 				continue
 			}
-			if err := messageStore.StoreMessage(msgID, chatJID, sender, content, ts, isFromMe,
-				mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength); err == nil {
+			if stored, err := messageStore.StoreMessage(msgID, chatJID, sender, content, ts, isFromMe,
+				mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength); err == nil && stored {
 				syncedCount++
 				_, _ = messageStore.SetQuote(msgID, chatJID, extractQuote(msg.Message.GetMessage()))
 				_ = messageStore.SetThumbnail(msgID, chatJID, sender, isFromMe, stickerOf(msg.Message.GetMessage()).GetPngThumbnail())

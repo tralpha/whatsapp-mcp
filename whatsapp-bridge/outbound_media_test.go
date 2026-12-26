@@ -3,11 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
-	"database/sql"
-	"net/url"
-	"os"
 	"os/exec"
-	"strings"
 	"testing"
 
 	"go.mau.fi/whatsmeow"
@@ -15,30 +11,8 @@ import (
 )
 
 // Exercise the actual receipt write and the same SQL read used by GET /api/media.
-// The table is private to this connection and vanishes on close.
 func TestOutboundReceiptRetainsUploadedMedia(t *testing.T) {
-	dsn := os.Getenv("BRIDGE_TEST_PG_DSN")
-	if dsn == "" {
-		t.Skip("set BRIDGE_TEST_PG_DSN to a disposable local PostgreSQL database")
-	}
-	target, err := url.Parse(dsn)
-	if err != nil || target.Scheme != "postgresql" || target.Hostname() != "127.0.0.1" ||
-		!strings.HasPrefix(target.Path, "/inbox_dev") {
-		t.Fatal("this fixture requires a disposable local inbox_dev database")
-	}
-	db, err := sql.Open("postgres", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(`CREATE TEMP TABLE messages (
-		id text, chat_jid text, sender text, content text, timestamp timestamptz, is_from_me boolean,
-		media_type text, filename text, url text, media_key bytea, file_sha256 bytea,
-		file_enc_sha256 bytea, file_length bigint, PRIMARY KEY (id,chat_jid))`); err != nil {
-		t.Fatal(err)
-	}
-	store := &MessageStore{db: db}
+	store := testStore(t)
 	client := &whatsmeow.Client{}
 	chat := types.NewJID("fixture", types.DefaultUserServer)
 	for _, filename := range []string{"fixture.jpg", "fixture.mp4", "voice.ogg", "fixture.pdf"} {

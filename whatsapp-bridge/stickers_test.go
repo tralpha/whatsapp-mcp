@@ -71,7 +71,7 @@ func TestStickerStorage(t *testing.T) {
 	store := testStore(t)
 	const chat = "111@lid"
 	now := time.Now()
-	if err := store.StoreMessage("S1", chat, "111", "", now, false, "sticker", "sticker_1.was", "https://x.net/a", []byte("k"), []byte("s"), []byte("e"), 9); err != nil {
+	if _, err := store.StoreMessage("S1", chat, "111", "", now, false, "sticker", "sticker_1.was", "https://x.net/a", []byte("k"), []byte("s"), []byte("e"), 9); err != nil {
 		t.Fatal(err)
 	}
 	still := testPNG(t)
@@ -84,7 +84,7 @@ func TestStickerStorage(t *testing.T) {
 	if got := store.Thumbnail("missing", chat); got != nil {
 		t.Fatal("thumbnail for an unknown message")
 	}
-	if err := store.StoreMessage("R1", chat, "111", "haha", now, false, "", "", "", nil, nil, nil, 0); err != nil {
+	if _, err := store.StoreMessage("R1", chat, "111", "haha", now, false, "", "", "", nil, nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	if q, err := store.SetQuote("R1", chat, quote{ID: "S1"}); err != nil || q.Text != "[sticker]" {
@@ -113,7 +113,7 @@ func TestThumbnailBelongsToItsSticker(t *testing.T) {
 	still := testPNG(t)
 	save := func(id, sender string, mine bool, kind, name, sha string) {
 		t.Helper()
-		if err := store.StoreMessage(id, chat, sender, "", time.Now(), mine, kind, name, "https://x.net/a", []byte("k"), []byte(sha), []byte("e"), 9); err != nil {
+		if _, err := store.StoreMessage(id, chat, sender, "", time.Now(), mine, kind, name, "https://x.net/a", []byte("k"), []byte(sha), []byte("e"), 9); err != nil {
 			t.Fatal(err)
 		}
 	}

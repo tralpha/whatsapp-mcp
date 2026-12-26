@@ -87,7 +87,7 @@ func TestStickerStorage(t *testing.T) {
 	if _, err := store.StoreMessage("R1", chat, "111", "haha", now, false, "", "", "", nil, nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
-	if q, err := store.SetQuote("R1", chat, quote{ID: "S1"}); err != nil || q.Text != "[sticker]" {
+	if q, err := store.SetQuote("R1", chat, "111", false, quote{ID: "S1"}); err != nil || q.Text != "[sticker]" {
 		t.Fatalf("quote %+v %v", q, err)
 	}
 	pending, err := store.PendingArchives(10)

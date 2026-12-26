@@ -58,7 +58,7 @@ func (store *MessageStore) SetThumbnail(id, chatJID, sender string, mine bool, s
 		return nil
 	}
 	_, err := store.db.Exec(`UPDATE messages SET thumbnail = $5 WHERE id = $1 AND chat_jid = $2
-		AND is_from_me = $4 AND (is_from_me OR `+samePerson("sender", "$3", "chat_jid")+`) AND `+isVectorSticker, id, chatJID, sender, mine, still)
+		AND `+authoredBy("$4", "$3")+` AND `+isVectorSticker, id, chatJID, sender, mine, still)
 	return err
 }
 

@@ -32,6 +32,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -186,7 +187,7 @@ func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time
 	_, err := store.db.Exec(
 		`INSERT INTO chats (jid, name, last_message_time) VALUES ($1, $2, $3)
 		 ON CONFLICT (jid) DO UPDATE SET name = EXCLUDED.name, last_message_time = EXCLUDED.last_message_time`,
-		jid, name, lastMessageTime,
+		jid, pgText(name), lastMessageTime,
 	)
 	return err
 }
@@ -202,14 +203,25 @@ func (store *MessageStore) UpdateLastRead(chatJID string, readAt time.Time) erro
 	return err
 }
 
-// samePerson compares two stored senders. One person appears as a LID or a phone
-// number, bare or as a full JID (history sync), and old group rows can name
-// nobody. Between two people only is_from_me tells them apart.
-func samePerson(a, b, chat string) string {
+// authoredBy is the ownership rule of every write to a stored message: only the
+// author's own message may change the row. mine and sender are SQL expressions
+// for the message at hand. One person appears as a LID or a phone number, bare
+// or as a full JID (history sync). Between two people only is_from_me tells them
+// apart; in a group or a status a row without a known author stays as it is.
+func authoredBy(mine, sender string) string {
 	user := func(col string) string { return `split_part(split_part(COALESCE(` + col + `, ''), '@', 1), ':', 1)` }
-	return `(` + chat + ` LIKE '%@lid' OR ` + chat + ` LIKE '%@s.whatsapp.net'
-		OR ` + user(a) + ` IN ('', split_part(` + chat + `, '@', 1), ` + user(b) + `)
-		OR EXISTS (SELECT 1 FROM whatsmeow_lid_map x WHERE (x.lid, x.pn) IN ((` + user(a) + `, ` + user(b) + `), (` + user(b) + `, ` + user(a) + `))))`
+	a, b, chat := user("messages.sender"), user(sender), "messages.chat_jid"
+	return `(messages.is_from_me = ` + mine + ` AND (messages.is_from_me
+		OR ` + chat + ` LIKE '%@lid' OR ` + chat + ` LIKE '%@s.whatsapp.net'
+		OR (` + a + ` NOT IN ('', split_part(` + chat + `, '@', 1)) AND (` + a + ` = ` + b + `
+			OR EXISTS (SELECT 1 FROM whatsmeow_lid_map x
+				WHERE (x.lid, x.pn) IN ((` + a + `, ` + b + `), (` + b + `, ` + a + `)))))))`
+}
+
+// pgText drops what Postgres cannot store. The sender chooses the text, and an
+// error here would skip the ownership check above.
+func pgText(s string) string {
+	return strings.ToValidUTF8(strings.ReplaceAll(s, "\x00", ""), "\uFFFD")
 }
 
 // StoreMessage reports whether the row was written. The sender chooses the ID,
@@ -217,6 +229,7 @@ func samePerson(a, b, chat string) string {
 // existing row alone.
 func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
 	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) (bool, error) {
+	content, filename, url = pgText(content), pgText(filename), pgText(url)
 	if content == "" && mediaType == "" {
 		return false, nil
 	}
@@ -237,7 +250,7 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 			file_enc_sha256 = EXCLUDED.file_enc_sha256,
 			file_length = EXCLUDED.file_length,
 			thumbnail = CASE WHEN messages.file_sha256 = EXCLUDED.file_sha256 THEN messages.thumbnail END
-		WHERE messages.is_from_me = EXCLUDED.is_from_me AND (messages.is_from_me OR `+samePerson("messages.sender", "EXCLUDED.sender", "messages.chat_jid")+`)`,
+		WHERE `+authoredBy("EXCLUDED.is_from_me", "EXCLUDED.sender"),
 		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
 	)
 	if err != nil {
@@ -263,7 +276,8 @@ func (store *MessageStore) StoredUnderOther(id, chatJID string, forms []string, 
 // guest could otherwise "quote" a hotel message that was never sent and the
 // drafter would trust it. The snippet is only the fallback for rows we never
 // stored (before the bridge existed, or a missed history sync).
-func (store *MessageStore) SetQuote(id, chatJID string, q quote) (quote, error) {
+func (store *MessageStore) SetQuote(id, chatJID, sender string, mine bool, q quote) (quote, error) {
+	q.ID, q.Sender, q.Text = pgText(q.ID), pgText(q.Sender), pgText(q.Text)
 	if q.ID == "" {
 		return q, nil
 	}
@@ -274,9 +288,9 @@ func (store *MessageStore) SetQuote(id, chatJID string, q quote) (quote, error) 
 		 UPDATE messages SET quoted_message_id = $3,
 		   quoted_sender = COALESCE((SELECT sender FROM orig), NULLIF($4, '')),
 		   quoted_text = COALESCE((SELECT text FROM orig), NULLIF($5, ''))
-		 WHERE id = $1 AND chat_jid = $2
+		 WHERE id = $1 AND chat_jid = $2 AND `+authoredBy("$6", "$7")+`
 		 RETURNING COALESCE(quoted_sender, ''), COALESCE(quoted_text, '')`,
-		id, chatJID, q.ID, q.Sender, q.Text).Scan(&q.Sender, &q.Text)
+		id, chatJID, q.ID, q.Sender, q.Text, mine, sender).Scan(&q.Sender, &q.Text)
 	if err == sql.ErrNoRows {
 		return q, nil // reply row itself not stored (e.g. empty content)
 	}
@@ -447,8 +461,8 @@ func (store *MessageStore) ApplyEdit(id, chatJID, content string, at time.Time, 
 	_, err := store.db.Exec(
 		`UPDATE messages SET original_content = COALESCE(original_content, content),
 		 content = $3, edited_at = $4
-		 WHERE id = $1 AND chat_jid = $2 AND is_from_me = $5 AND (is_from_me OR `+samePerson("sender", "$6", "chat_jid")+`)`,
-		id, chatJID, content, at, fromMe, sender)
+		 WHERE id = $1 AND chat_jid = $2 AND `+authoredBy("$5", "$6"),
+		id, chatJID, pgText(content), at, fromMe, sender)
 	return err
 }
 
@@ -459,7 +473,7 @@ func (store *MessageStore) ApplyEdit(id, chatJID, content string, at time.Time, 
 func (store *MessageStore) MarkDeleted(id, chatJID string, at time.Time, fromMe bool, sender string, asAdmin bool) error {
 	_, err := store.db.Exec(
 		`UPDATE messages SET deleted_at = $3
-		 WHERE id = $1 AND chat_jid = $2 AND ($6 OR (is_from_me = $4 AND (is_from_me OR `+samePerson("sender", "$5", "chat_jid")+`)))`,
+		 WHERE id = $1 AND chat_jid = $2 AND ($6 OR `+authoredBy("$4", "$5")+`)`,
 		id, chatJID, at, fromMe, sender, asAdmin)
 	return err
 }
@@ -1619,6 +1633,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 
 	content := extractTextContent(msg.Message)
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg.Message)
+	content, filename = pgText(content), pgText(filename) // The webhook's readers store them too.
 	if !msg.Info.IsFromMe {
 		// Whatever arrived ends "typing", once it is stored and can be read.
 		defer func() {
@@ -1640,12 +1655,17 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		logger.Warnf("Refused a message that reuses the ID of another sender's message: %s", msg.Info.ID)
 		return
 	}
-	if err := messageStore.SetThumbnail(msg.Info.ID, chatJID, sender, msg.Info.IsFromMe, stickerOf(msg.Message).GetPngThumbnail()); err != nil {
-		logger.Warnf("SetThumbnail %s: %v", msg.Info.ID, err)
-	}
-	q, err := messageStore.SetQuote(msg.Info.ID, chatJID, extractQuote(msg.Message))
-	if err != nil {
-		logger.Warnf("SetQuote %s: %v", msg.Info.ID, err)
+	// Only the ID of the quoted message unless our own copy confirms the rest.
+	q := quote{ID: pgText(extractQuote(msg.Message).ID)}
+	if stored {
+		if err := messageStore.SetThumbnail(msg.Info.ID, chatJID, sender, msg.Info.IsFromMe, stickerOf(msg.Message).GetPngThumbnail()); err != nil {
+			logger.Warnf("SetThumbnail %s: %v", msg.Info.ID, err)
+		}
+		if kept, err := messageStore.SetQuote(msg.Info.ID, chatJID, sender, msg.Info.IsFromMe, extractQuote(msg.Message)); err != nil {
+			logger.Warnf("SetQuote %s: %v", msg.Info.ID, err)
+		} else {
+			q = kept
+		}
 	}
 
 	timestamp := msg.Info.Timestamp.Format("2006-01-02 15:04:05")
@@ -2292,7 +2312,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, retry
 		}
 		// whatsmeow does not echo our own sends; mirror /api/send and persist.
 		persistOutbound(client, messageStore, resp.ID, chatJID, req.Message, "", "", whatsmeow.UploadResponse{})
-		if _, err := messageStore.SetQuote(resp.ID, chatJID.String(), quote{ID: req.MessageID, Sender: senderJID.User, Text: req.QuotedText}); err != nil {
+		if _, err := messageStore.SetQuote(resp.ID, chatJID.String(), "", true, quote{ID: req.MessageID, Sender: senderJID.User, Text: req.QuotedText}); err != nil {
 			fmt.Printf("[reply] persist quote %s failed: %v\n", resp.ID, err)
 		}
 		_ = json.NewEncoder(w).Encode(SendMessageResponse{Success: true, Message: "Reply sent", MessageID: resp.ID})
@@ -3599,21 +3619,10 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 			if content == "" && mediaType == "" {
 				continue
 			}
-			var sender string
-			isFromMe := false
-			if msg.Message.Key != nil {
-				if msg.Message.Key.FromMe != nil {
-					isFromMe = *msg.Message.Key.FromMe
-				}
-				if !isFromMe && msg.Message.Key.Participant != nil && *msg.Message.Key.Participant != "" {
-					sender = *msg.Message.Key.Participant
-				} else if isFromMe {
-					sender = client.Store.ID.User
-				} else {
-					sender = jid.User
-				}
-			} else {
-				sender = jid.User
+			isFromMe := msg.Message.GetKey().GetFromMe()
+			sender := historyAuthor(jid, msg.Message)
+			if isFromMe {
+				sender = client.Store.ID.User
 			}
 			msgID := ""
 			if msg.Message.Key != nil && msg.Message.Key.ID != nil {
@@ -3633,7 +3642,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 			if stored, err := messageStore.StoreMessage(msgID, chatJID, sender, content, ts, isFromMe,
 				mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength); err == nil && stored {
 				syncedCount++
-				_, _ = messageStore.SetQuote(msgID, chatJID, extractQuote(msg.Message.GetMessage()))
+				_, _ = messageStore.SetQuote(msgID, chatJID, sender, isFromMe, extractQuote(msg.Message.GetMessage()))
 				_ = messageStore.SetThumbnail(msgID, chatJID, sender, isFromMe, stickerOf(msg.Message.GetMessage()).GetPngThumbnail())
 			}
 		}
@@ -3754,4 +3763,18 @@ func placeholderWaveform(duration uint32) []byte {
 		waveform[i] = byte(val)
 	}
 	return waveform
+}
+
+// historyAuthor names who wrote an imported message. Empty when a group or a
+// status does not say: a wrong author would let a stranger claim the row.
+func historyAuthor(chat types.JID, msg *waWeb.WebMessageInfo) string {
+	for _, p := range []string{msg.GetKey().GetParticipant(), msg.GetParticipant()} {
+		if p != "" {
+			return p
+		}
+	}
+	if chat.Server == types.DefaultUserServer || chat.Server == types.HiddenUserServer {
+		return chat.User
+	}
+	return ""
 }

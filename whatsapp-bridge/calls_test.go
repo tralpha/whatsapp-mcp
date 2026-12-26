@@ -105,7 +105,7 @@ func TestBackfillMissedCalls(t *testing.T) {
 			}
 		}
 		if chat != "latest@lid" {
-			if err := store.StoreMessage("M", chat, "x", "later", now, true, "", "", "", nil, nil, nil, 0); err != nil {
+			if _, err := store.StoreMessage("M", chat, "x", "later", now, true, "", "", "", nil, nil, nil, 0); err != nil {
 				t.Fatal(err)
 			}
 		}

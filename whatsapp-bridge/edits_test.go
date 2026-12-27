@@ -114,6 +114,31 @@ func TestEncryptedEditChangesTheStoredMessage(t *testing.T) {
 	}
 }
 
+// Edit and delete requests may name the chat by number while the row has the LID.
+func TestOwnChangesReachTheRowUnderEitherAddress(t *testing.T) {
+	store, client := testStore(t), fixtureClient(nil)
+	if err := store.StoreChat("777@lid", "Fixture", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`INSERT INTO messages(id,chat_jid,sender,content,timestamp,is_from_me) VALUES('M','777@lid','555','before',now(),true)`); err != nil {
+		t.Fatal(err)
+	}
+	chats := chatForms(client, types.NewJID("237600", types.DefaultUserServer))
+	if _, _, _, found, err := store.GetMessageMeta("M", chats); err != nil || !found {
+		t.Fatal("row not found by number", err)
+	}
+	if err := store.ApplyEdit("M", chats, "after", time.Now(), true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkDeleted("M", chats, time.Now(), true, "", false); err != nil {
+		t.Fatal(err)
+	}
+	var ok bool
+	if err := store.db.QueryRow(`SELECT content='after' AND deleted_at IS NOT NULL FROM messages`).Scan(&ok); err != nil || !ok {
+		t.Fatal("the stored row did not change", err)
+	}
+}
+
 // The other phone shows the author of a quote by this address. A LID sent as a
 // phone number is a number nobody has, so it showed bare digits.
 func TestQuotedAuthorIsAnAddressTheOtherPhoneKnows(t *testing.T) {

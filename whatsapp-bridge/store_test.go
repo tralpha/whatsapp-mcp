@@ -113,8 +113,8 @@ func TestOnlyTheAuthorChangesAStoredRow(t *testing.T) {
 		_, err := store.SetQuote(id, c.chat, c.then, c.thenMine, quote{ID: "Q", Text: "quoted"})
 		fail(err)
 		fail(store.SetThumbnail(id, c.chat, c.then, c.thenMine, testPNG(t)))
-		fail(store.ApplyEdit(id, c.chat, "edited", time.Now(), c.thenMine, c.then))
-		fail(store.MarkDeleted(id, c.chat, time.Now(), c.thenMine, c.then, false))
+		fail(store.ApplyEdit(id, []string{c.chat}, "edited", time.Now(), c.thenMine, c.then))
+		fail(store.MarkDeleted(id, []string{c.chat}, time.Now(), c.thenMine, c.then, false))
 		var text string
 		var quoted, still, gone bool
 		read := func() {
@@ -146,7 +146,7 @@ func TestUnstorableTextIsCleaned(t *testing.T) {
 	if _, err := store.SetQuote("N1", chat, "777", false, quote{ID: "Q\x00", Text: "q\x00"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.ApplyEdit("N1", chat, "c\x00d", time.Now(), false, "777"); err != nil {
+	if err := store.ApplyEdit("N1", []string{chat}, "c\x00d", time.Now(), false, "777"); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.StoreChat(chat, "n\x00", time.Now()); err != nil {

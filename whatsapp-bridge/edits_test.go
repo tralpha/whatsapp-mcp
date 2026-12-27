@@ -117,15 +117,19 @@ func TestEncryptedEditChangesTheStoredMessage(t *testing.T) {
 // Edit and delete requests may name the chat by number while the row has the LID.
 func TestOwnChangesReachTheRowUnderEitherAddress(t *testing.T) {
 	store, client := testStore(t), fixtureClient(nil)
-	if err := store.StoreChat("777@lid", "Fixture", time.Now()); err != nil {
-		t.Fatal(err)
+	for _, chat := range []string{"777@lid", "237600@s.whatsapp.net"} {
+		if err := store.StoreChat(chat, "Fixture", time.Now()); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err := store.db.Exec(`INSERT INTO messages(id,chat_jid,sender,content,timestamp,is_from_me) VALUES('M','777@lid','555','before',now(),true)`); err != nil {
+	// The contact reuses our message id under the other address.
+	if _, err := store.db.Exec(`INSERT INTO messages(id,chat_jid,sender,content,timestamp,is_from_me) VALUES
+		('M','237600@s.whatsapp.net','777','theirs',now(),false), ('M','777@lid','555','before',now(),true)`); err != nil {
 		t.Fatal(err)
 	}
 	chats := chatForms(client, types.NewJID("237600", types.DefaultUserServer))
-	if _, _, _, found, err := store.GetMessageMeta("M", chats); err != nil || !found {
-		t.Fatal("row not found by number", err)
+	if mine, _, _, found, err := store.GetMessageMeta("M", chats); err != nil || !found || !mine {
+		t.Fatal("our row not found by number", found, mine, err)
 	}
 	if err := store.ApplyEdit("M", chats, "after", time.Now(), true, ""); err != nil {
 		t.Fatal(err)
@@ -134,7 +138,8 @@ func TestOwnChangesReachTheRowUnderEitherAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ok bool
-	if err := store.db.QueryRow(`SELECT content='after' AND deleted_at IS NOT NULL FROM messages`).Scan(&ok); err != nil || !ok {
+	if err := store.db.QueryRow(`SELECT bool_and(CASE WHEN is_from_me THEN content='after' AND deleted_at IS NOT NULL
+		ELSE content='theirs' AND deleted_at IS NULL END) FROM messages`).Scan(&ok); err != nil || !ok {
 		t.Fatal("the stored row did not change", err)
 	}
 }

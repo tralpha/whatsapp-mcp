@@ -496,7 +496,8 @@ func (store *MessageStore) MarkDeleted(id string, chats []string, at time.Time, 
 func (store *MessageStore) GetMessageMeta(id string, chats []string) (isFromMe bool, ts time.Time, mediaType string, found bool, err error) {
 	var mt sql.NullString
 	err = store.db.QueryRow(
-		`SELECT is_from_me, timestamp, media_type FROM messages WHERE id = $1 AND chat_jid = ANY($2)`,
+		`SELECT is_from_me, timestamp, media_type FROM messages WHERE id = $1 AND chat_jid = ANY($2)
+		 ORDER BY is_from_me DESC LIMIT 1`,
 		id, pq.Array(chats)).Scan(&isFromMe, &ts, &mt)
 	if err == sql.ErrNoRows {
 		return false, time.Time{}, "", false, nil

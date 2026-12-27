@@ -32,6 +32,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -39,6 +40,7 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // envOrDefault returns the env var or fallback.
@@ -1345,6 +1347,31 @@ func preferLID(client *whatsmeow.Client, jid types.JID) types.JID {
 	return lid
 }
 
+// authorJID is the address of a message's author, as WhatsApp itself writes it
+// in a quote or a message key. Our rows keep the bare user, which is a LID in
+// nearly every chat: sent as a phone number it is a number nobody has.
+func authorJID(client *whatsmeow.Client, sender string) (types.JID, error) {
+	jid := types.NewJID(sender, types.DefaultUserServer)
+	if strings.Contains(sender, "@") {
+		parsed, err := types.ParseJID(sender)
+		if err != nil {
+			return types.EmptyJID, err
+		}
+		jid = parsed.ToNonAD()
+	}
+	if client.Store == nil || client.Store.LIDs == nil {
+		return jid, nil
+	}
+	if own := client.Store.LID.ToNonAD(); !own.IsEmpty() && (jid.User == own.User || client.Store.ID != nil && jid.User == client.Store.ID.User) {
+		return own, nil
+	}
+	lid := types.NewJID(jid.User, types.HiddenUserServer)
+	if pn, err := client.Store.LIDs.GetPNForLID(context.Background(), lid); err == nil && !pn.IsEmpty() {
+		return lid, nil
+	}
+	return preferLID(client, jid), nil
+}
+
 // chatForms returns a DM chat JID in both its phone-number and LID forms,
 // since rows are stored under whichever the bridge resolved at write time.
 func chatForms(client *whatsmeow.Client, chat types.JID) []string {
@@ -1574,6 +1601,18 @@ func fireWebhook(payload WebhookPayload, webhookURL, webhookSecret string) {
 // Handle regular incoming messages with media support
 func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger,
 	account, webhookURL, webhookSecret string) {
+	// An edit in a chat comes encrypted with the secret of the message it changes.
+	// Opened, it is an ordinary edit and is handled below.
+	if enc := msg.Message.GetSecretEncryptedMessage(); enc.GetSecretEncType() == waE2E.SecretEncryptedMessage_MESSAGE_EDIT {
+		opened, err := client.DecryptSecretEncryptedMessage(context.Background(), msg)
+		if err != nil {
+			logger.Warnf("Could not open the edit of %s: %v", enc.GetTargetMessageKey().GetID(), err)
+			return
+		}
+		msg.RawMessage = opened
+		msg.UnwrapRaw()
+	}
+
 	chatJID := msg.Info.Chat.String()
 	sender := msg.Info.Sender.User
 	name := GetChatName(client, messageStore, msg.Info.Chat, chatJID, nil, sender, logger)
@@ -1624,13 +1663,18 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		switch pm.GetType() {
 		case waProto.ProtocolMessage_MESSAGE_EDIT:
 			newText := extractTextContent(pm.GetEditedMessage())
-			if err := messageStore.ApplyEdit(target, chatJID, newText, msg.Info.Timestamp, msg.Info.IsFromMe, sender); err != nil {
-				logger.Warnf("ApplyEdit %s: %v", target, err)
+			// What the Inbox sent may be stored under the number, the edit under the LID.
+			for _, chat := range chatForms(client, msg.Info.Chat) {
+				if err := messageStore.ApplyEdit(target, chat, newText, msg.Info.Timestamp, msg.Info.IsFromMe, sender); err != nil {
+					logger.Warnf("ApplyEdit %s: %v", target, err)
+				}
 			}
 			fmt.Printf("[%s] ✏️ %s edited %s: %s\n", msg.Info.Timestamp.Format("2006-01-02 15:04:05"), sender, target, newText)
 		case waProto.ProtocolMessage_REVOKE:
-			if err := messageStore.MarkDeleted(target, chatJID, msg.Info.Timestamp, msg.Info.IsFromMe, sender, false); err != nil {
-				logger.Warnf("MarkDeleted %s: %v", target, err)
+			for _, chat := range chatForms(client, msg.Info.Chat) {
+				if err := messageStore.MarkDeleted(target, chat, msg.Info.Timestamp, msg.Info.IsFromMe, sender, false); err != nil {
+					logger.Warnf("MarkDeleted %s: %v", target, err)
+				}
 			}
 			fmt.Printf("[%s] 🗑️ %s deleted %s\n", msg.Info.Timestamp.Format("2006-01-02 15:04:05"), sender, target)
 		}
@@ -1648,6 +1692,15 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	}
 
 	if content == "" && mediaType == "" {
+		// Never silently: stickers and edits went missing this way for months.
+		var kinds []string
+		msg.Message.ProtoReflect().Range(func(f protoreflect.FieldDescriptor, _ protoreflect.Value) bool {
+			if f.Name() != "messageContextInfo" {
+				kinds = append(kinds, string(f.Name()))
+			}
+			return true
+		})
+		logger.Warnf("Not stored, no case for this kind: %v (%s)", kinds, msg.Info.ID)
 		return
 	}
 
@@ -2145,17 +2198,10 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, retry
 			http.Error(w, fmt.Sprintf("Error parsing chat_jid: %v", err), http.StatusBadRequest)
 			return
 		}
-		// Sender is normally a full JID from the caller's messages table. Tolerate
-		// a bare number by appending the default WhatsApp server.
-		var senderJID types.JID
-		if strings.Contains(req.Sender, "@") {
-			senderJID, err = types.ParseJID(req.Sender)
-			if err != nil {
-				http.Error(w, fmt.Sprintf("Error parsing sender: %v", err), http.StatusBadRequest)
-				return
-			}
-		} else {
-			senderJID = types.JID{User: req.Sender, Server: "s.whatsapp.net"}
+		senderJID, err := authorJID(client, req.Sender)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("Error parsing sender: %v", err), http.StatusBadRequest)
+			return
 		}
 
 		reactionMsg := client.BuildReaction(chatJID, senderJID, req.MessageID, req.Reaction)
@@ -2282,17 +2328,10 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, retry
 			http.Error(w, fmt.Sprintf("Error parsing chat_jid: %v", err), http.StatusBadRequest)
 			return
 		}
-		// Sender is the quoted message's author, as stored on the messages row.
-		// Tolerate a bare number like /api/react and /api/status-reply.
-		var senderJID types.JID
-		if strings.Contains(req.Sender, "@") {
-			senderJID, err = types.ParseJID(req.Sender)
-			if err != nil {
-				http.Error(w, fmt.Sprintf("Error parsing sender: %v", err), http.StatusBadRequest)
-				return
-			}
-		} else {
-			senderJID = types.JID{User: req.Sender, Server: "s.whatsapp.net"}
+		senderJID, err := authorJID(client, req.Sender)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("Error parsing sender: %v", err), http.StatusBadRequest)
+			return
 		}
 
 		ctxInfo := &waProto.ContextInfo{
@@ -2406,14 +2445,10 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, retry
 		}
 		senderJID := types.EmptyJID // own message
 		if req.Sender != "" {
-			if strings.Contains(req.Sender, "@") {
-				senderJID, err = types.ParseJID(req.Sender)
-				if err != nil {
-					http.Error(w, fmt.Sprintf("Error parsing sender: %v", err), http.StatusBadRequest)
-					return
-				}
-			} else {
-				senderJID = types.JID{User: req.Sender, Server: "s.whatsapp.net"}
+			senderJID, err = authorJID(client, req.Sender)
+			if err != nil {
+				http.Error(w, fmt.Sprintf("Error parsing sender: %v", err), http.StatusBadRequest)
+				return
 			}
 		}
 		isFromMe, ts, _, found, err := messageStore.GetMessageMeta(req.MessageID, chatJID.String())

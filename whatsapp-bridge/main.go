@@ -130,6 +130,7 @@ func NewMessageStore(dsn string) (*MessageStore, error) {
 		ALTER TABLE messages ADD COLUMN IF NOT EXISTS read_at TIMESTAMPTZ;
 		ALTER TABLE messages ADD COLUMN IF NOT EXISTS played_at TIMESTAMPTZ;
 		ALTER TABLE messages ADD COLUMN IF NOT EXISTS thumbnail BYTEA;
+		ALTER TABLE messages ADD COLUMN IF NOT EXISTS card JSONB;
 		CREATE TABLE IF NOT EXISTS calls (
 			call_id TEXT PRIMARY KEY,
 			from_jid TEXT NOT NULL,
@@ -333,6 +334,14 @@ func extractQuote(msg *waProto.Message) quote {
 		ci = msg.GetDocumentMessage().GetContextInfo()
 	case stickerOf(msg) != nil:
 		ci = stickerOf(msg).GetContextInfo()
+	case msg.GetLocationMessage() != nil:
+		ci = msg.GetLocationMessage().GetContextInfo()
+	case msg.GetLiveLocationMessage() != nil:
+		ci = msg.GetLiveLocationMessage().GetContextInfo()
+	case msg.GetContactMessage() != nil:
+		ci = msg.GetContactMessage().GetContextInfo()
+	case msg.GetContactsArrayMessage() != nil:
+		ci = msg.GetContactsArrayMessage().GetContextInfo()
 	}
 	if ci.GetStanzaID() == "" {
 		return quote{}
@@ -909,7 +918,7 @@ func extractTextContent(msg *waProto.Message) string {
 			return t
 		}
 	}
-	return ""
+	return cardOf(msg).text(msg)
 }
 
 // SendMessageResponse represents the response for the send message API
@@ -1521,7 +1530,7 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 		return "sticker", stickerFilename(st),
 			st.GetURL(), st.GetMediaKey(), st.GetFileSHA256(), st.GetFileEncSHA256(), st.GetFileLength()
 	}
-	return "", "", "", nil, nil, nil, 0
+	return cardKind(msg), "", "", nil, nil, nil, 0
 }
 
 // notifyMissedCall sends a missed call down the same webhook as an inbound
@@ -1720,6 +1729,9 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	if stored {
 		if err := messageStore.SetThumbnail(msg.Info.ID, chatJID, sender, msg.Info.IsFromMe, stickerOf(msg.Message).GetPngThumbnail()); err != nil {
 			logger.Warnf("SetThumbnail %s: %v", msg.Info.ID, err)
+		}
+		if err := messageStore.SetCard(msg.Info.ID, chatJID, sender, msg.Info.IsFromMe, cardOf(msg.Message)); err != nil {
+			logger.Warnf("SetCard %s: %v", msg.Info.ID, err)
 		}
 		if kept, err := messageStore.SetQuote(msg.Info.ID, chatJID, sender, msg.Info.IsFromMe, extractQuote(msg.Message)); err != nil {
 			logger.Warnf("SetQuote %s: %v", msg.Info.ID, err)
@@ -2168,6 +2180,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, retry
 	})
 
 	mux.HandleFunc("/api/send-sticker", handleSendSticker(client, messageStore))
+	mux.HandleFunc("/api/send-card", handleSendCard(client, messageStore))
 	mux.HandleFunc("/api/live", handleLive(client, waLog.Stdout("Live", "WARN", true)))
 
 	// /api/react — react to a message with an emoji (tap-and-hold ❤️).
@@ -3686,6 +3699,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				syncedCount++
 				_, _ = messageStore.SetQuote(msgID, chatJID, sender, isFromMe, extractQuote(msg.Message.GetMessage()))
 				_ = messageStore.SetThumbnail(msgID, chatJID, sender, isFromMe, stickerOf(msg.Message.GetMessage()).GetPngThumbnail())
+				_ = messageStore.SetCard(msgID, chatJID, sender, isFromMe, cardOf(msg.Message.GetMessage()))
 			}
 		}
 	}

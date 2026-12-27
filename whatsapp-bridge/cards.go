@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
@@ -63,14 +64,28 @@ func (p *placeCard) valid() bool {
 	return math.Abs(p.Lat) <= 90 && math.Abs(p.Lng) <= 180 // False for NaN too.
 }
 
-func clean(s string) string { return strings.TrimSpace(pgText(s)) }
+// clean makes one line of at most 200 characters, what the inbox accepts.
+func clean(s string) string {
+	s = strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, strings.ReplaceAll(pgText(s), "\x00", "")))
+	if r := []rune(s); len(r) > 200 {
+		s = string(r[:200])
+	}
+	return s
+}
 
 // unwrapped peels the wrappers of disappearing messages. Live events arrive
 // without them, history sync does not.
 func unwrapped(m *waProto.Message) *waProto.Message {
-	for _, inner := range []*waProto.Message{m.GetEphemeralMessage().GetMessage(), m.GetDeviceSentMessage().GetMessage()} {
-		if inner != nil {
-			return unwrapped(inner)
+	for range 4 {
+		if inner := m.GetEphemeralMessage().GetMessage(); inner != nil {
+			m = inner
+		} else if inner := m.GetDeviceSentMessage().GetMessage(); inner != nil {
+			m = inner
 		}
 	}
 	return m
@@ -104,14 +119,13 @@ func cardOf(m *waProto.Message) (c card) {
 	if one := m.GetContactMessage(); one != nil {
 		shared = append(shared, one)
 	}
-	for _, s := range shared {
-		if p := readVCard(s.GetVcard()); len(c.Contacts) < maxSharedContacts {
-			if name := clean(s.GetDisplayName()); name != "" {
-				p.Name = name
-			}
-			if p.Name != "" || len(p.Phones) > 0 {
-				c.Contacts = append(c.Contacts, p)
-			}
+	for _, s := range shared[:min(len(shared), maxSharedContacts)] {
+		p := readVCard(s.GetVcard())
+		if name := clean(s.GetDisplayName()); name != "" {
+			p.Name = name
+		}
+		if p.Name != "" || len(p.Phones) > 0 {
+			c.Contacts = append(c.Contacts, p)
 		}
 	}
 	return c
@@ -152,12 +166,14 @@ func (store *MessageStore) SetCard(id, chatJID, sender string, mine bool, c card
 	return err
 }
 
+var waid = regexp.MustCompile(`^[0-9]{5,20}$`)
 var vcardType = regexp.MustCompile(`(?i)\b(cell|mobile|work|home|main|iphone)\b`)
 var vcardUnescape = strings.NewReplacer(`\n`, " ", `\N`, " ", `\,`, ",", `\;`, ";", `\\`, `\`)
 var vcardEscape = strings.NewReplacer("\r", "", "\n", `\n`, ",", `\,`, ";", `\;`, `\`, `\\`)
 
 // readVCard takes what a contact sheet shows: name, company, numbers, emails.
 func readVCard(raw string) (p person) {
+	raw = raw[:min(len(raw), 64<<10)] // A picture inside can be far larger.
 	raw = strings.ReplaceAll(pgText(raw), "\r\n", "\n")
 	raw = strings.NewReplacer("\n ", "", "\n\t", "", "=\n", "").Replace(raw)
 	labels, groups := map[string]string{}, []string{}
@@ -205,7 +221,7 @@ func readVCard(raw string) (p person) {
 					n.Label = strings.ToUpper(kind[:1]) + kind[1:]
 				}
 			}
-			if !regexp.MustCompile(`^[0-9]{5,20}$`).MatchString(n.WA) {
+			if !waid.MatchString(n.WA) {
 				n.WA = ""
 			}
 			p.Phones, groups = append(p.Phones, n), append(groups, group)
@@ -232,7 +248,7 @@ func (p person) vcard() string {
 		if n.Label != "" {
 			out += ";type=" + vcardType.FindString(n.Label)
 		}
-		if n.WA != "" {
+		if waid.MatchString(n.WA) {
 			out += ";waid=" + n.WA
 		}
 		out += ":" + vcardEscape.Replace(n.Number) + "\n"
@@ -289,11 +305,6 @@ func handleSendCard(client *whatsmeow.Client, store *MessageStore) http.HandlerF
 		}
 		var req struct {
 			Recipient string `json:"recipient"`
-			// Live marks a live location. Sequence and MessageID repeat one with a
-			// newer place. Whether phones then move the pin is not proven.
-			Live      bool   `json:"live"`
-			Sequence  int64  `json:"sequence"`
-			MessageID string `json:"message_id"`
 			card
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
@@ -304,7 +315,7 @@ func handleSendCard(client *whatsmeow.Client, store *MessageStore) http.HandlerF
 			http.Error(w, "recipient and a valid location or contacts are required", http.StatusBadRequest)
 			return
 		}
-		id, err := sendCard(client, store, req.Recipient, req.card, req.Live, req.Sequence, req.MessageID)
+		id, err := sendCard(client, store, req.Recipient, req.card)
 		w.Header().Set("Content-Type", "application/json")
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -315,7 +326,7 @@ func handleSendCard(client *whatsmeow.Client, store *MessageStore) http.HandlerF
 	}
 }
 
-func sendCard(client *whatsmeow.Client, store *MessageStore, recipient string, c card, live bool, sequence int64, again string) (string, error) {
+func sendCard(client *whatsmeow.Client, store *MessageStore, recipient string, c card) (string, error) {
 	if !client.IsConnected() {
 		return "", fmt.Errorf("Not connected to WhatsApp")
 	}
@@ -330,11 +341,7 @@ func sendCard(client *whatsmeow.Client, store *MessageStore, recipient string, c
 	if err != nil {
 		return "", err
 	}
-	if l := c.Location; live && l != nil {
-		m = &waProto.Message{LiveLocationMessage: &waProto.LiveLocationMessage{DegreesLatitude: &l.Lat, DegreesLongitude: &l.Lng,
-			AccuracyInMeters: &l.Accuracy, SequenceNumber: proto.Int64(max(sequence, 1))}}
-	}
-	resp, err := client.SendMessage(context.Background(), to, m, whatsmeow.SendRequestExtra{ID: again})
+	resp, err := client.SendMessage(context.Background(), to, m)
 	if err != nil {
 		return "", fmt.Errorf("Error sending message: %w", err)
 	}

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
@@ -103,12 +104,42 @@ func TestLocationsAndContactsAreStored(t *testing.T) {
 	if _, _, quoted, _ := row("L5"); quoted != "Hotel, Rue 1, Yaounde" {
 		t.Errorf("a location can answer a message: %q", quoted)
 	}
+	receive("L4", &waE2E.Message{Conversation: proto.String("Never mind")})
+	if _, content, _, c := row("L4"); content != "Never mind" || c.Location != nil {
+		t.Errorf("a text kept the place that was there before: %q %+v", content, c.Location)
+	}
 	// Another sender's message under the same ID changes nothing.
 	if err := store.SetCard("L1", "120@g.us", "888", false, card{Location: &placeCard{Lat: 1}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, c := row("L1"); c.Location.Lat != 3.91 {
 		t.Error("a stranger moved a location")
+	}
+}
+
+func TestCardsFromStrangersStayWithinBounds(t *testing.T) {
+	long := &waE2E.LocationMessage{DegreesLatitude: proto.Float64(1), DegreesLongitude: proto.Float64(1),
+		Address: proto.String("Rue 1\nYaounde " + strings.Repeat("é", 500))}
+	if a := cardOf(&waE2E.Message{LocationMessage: long}).Location.Address; !strings.HasPrefix(a, "Rue 1 Yaounde") || utf8.RuneCountInString(a) != 200 {
+		t.Errorf("address of %d characters: %.30q", utf8.RuneCountInString(a), a)
+	}
+	many := make([]*waE2E.ContactMessage, 5000)
+	for i := range many {
+		many[i] = &waE2E.ContactMessage{Vcard: proto.String("TEL:1")}
+	}
+	many[0] = &waE2E.ContactMessage{Vcard: proto.String("TEL:1\nPHOTO:" + strings.Repeat("A", 1<<20) + "\nORG:Late")}
+	if c := cardOf(&waE2E.Message{ContactsArrayMessage: &waE2E.ContactsArrayMessage{Contacts: many}}).Contacts; len(c) != 100 || c[0].Org != "" {
+		t.Errorf("%d contacts, first %+v", len(c), c[0])
+	}
+	deep := &waE2E.Message{LocationMessage: long}
+	for range 1000 {
+		deep = &waE2E.Message{EphemeralMessage: &waE2E.FutureProofMessage{Message: deep}}
+	}
+	if cardKind(deep) != "" {
+		t.Error("followed a thousand wrappers")
+	}
+	if v := (person{Name: "A", Phones: []phone{{Number: "1", WA: "1\nNOTE:x"}}}).vcard(); strings.Contains(v, "NOTE") {
+		t.Errorf("a number added a line: %q", v)
 	}
 }
 

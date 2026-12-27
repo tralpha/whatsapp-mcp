@@ -258,7 +258,8 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 			file_sha256 = EXCLUDED.file_sha256,
 			file_enc_sha256 = EXCLUDED.file_enc_sha256,
 			file_length = EXCLUDED.file_length,
-			thumbnail = CASE WHEN messages.file_sha256 = EXCLUDED.file_sha256 THEN messages.thumbnail END
+			thumbnail = CASE WHEN messages.file_sha256 = EXCLUDED.file_sha256 THEN messages.thumbnail END,
+			card = CASE WHEN messages.media_type = EXCLUDED.media_type THEN messages.card END
 		WHERE `+authoredBy("EXCLUDED.is_from_me", "EXCLUDED.sender"),
 		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
 	)

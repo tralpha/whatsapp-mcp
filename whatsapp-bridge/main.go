@@ -3171,6 +3171,7 @@ func main() {
 		logger.Errorf("Failed to create WhatsApp client")
 		return
 	}
+	keepSentMessagesForRetry(client)
 
 	messageStore, err := NewMessageStore(dsn)
 	if err != nil {

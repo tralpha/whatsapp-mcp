@@ -10,6 +10,17 @@
           }
         ]
       }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 30,
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/cloud_transcript.py\" wait"
+          }
+        ]
+      }
     ]
   }
 }

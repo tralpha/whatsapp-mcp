@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 30,
+            "command": "[ \"$CLAUDE_CODE_REMOTE\" = true ] || exit 0; python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/cloud_transcript.py\""
+          }
+        ]
+      }
+    ]
+  }
+}
